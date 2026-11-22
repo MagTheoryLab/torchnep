@@ -32,6 +32,7 @@ card's memory.
 
 import contextlib
 import hashlib
+from itertools import islice
 import math
 import os
 import platform
@@ -326,6 +327,8 @@ class StreamDataStore:
         self._basis_fn = self._basis_impl  # swapped by compile_basis()
 
         self.natoms = [int(s["natoms"]) for s in structures]
+        self.contrast_specs = ([s.get("contrast_spec") for s in structures]
+                               if any("contrast_spec" in s for s in structures) else None)
         self._nat = np.asarray(self.natoms, dtype=np.int64)
         self._nrad = np.asarray([len(s["pair_i_rad"]) for s in structures],
                                 dtype=np.int64)

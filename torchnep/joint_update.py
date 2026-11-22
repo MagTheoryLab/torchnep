@@ -25,7 +25,8 @@ def physical_residual(model, batch, weights, backend, counts=None):
     batch['need_tau'] = t > 0
     result = model.compute_properties_cached(
         batch, need_forces=f > 0, need_virial=v > 0,
-        backend=backend, create_graph=True)
+        backend=backend, create_graph=True,
+        include_baseline="energy_residual" not in batch)
     active = model.spin_dof_type_active[batch['atom_types']]
     masks = [batch['energy_mask'], batch['force_mask'], batch['virial_mask'],
              batch['mforce_mask'] & active, batch['tau_mask'] & active]
@@ -38,7 +39,9 @@ def physical_residual(model, batch, weights, backend, counts=None):
         if weight <= 0:
             continue
         if index == 0:
-            diff = (result['Etot'] - batch['energy']) / batch['natoms']
+            diff = (result['Etot'] - batch.get('energy_residual', batch['energy'])) / batch['natoms']
+            if 'energy_loss_weight' in batch:
+                diff = diff * batch['energy_loss_weight'].sqrt()
         elif index == 2:
             if 'virial' not in result or batch['virial'].shape[1] != 9:
                 continue

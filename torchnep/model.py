@@ -423,7 +423,8 @@ class NEPModel(nn.Module):
                            backend: str = "loop", spins=None,
                            need_mforce=False, need_tau=False,
                            rij_spin=None, pi_spin=None, pj_spin=None,
-                           create_graph: Optional[bool] = None):
+                           create_graph: Optional[bool] = None,
+                           include_baseline: bool = True):
         """Compute energy, forces, virial (autograd-through-rij path)."""
         dtype = rij_rad.dtype
         device = rij_rad.device
@@ -444,7 +445,8 @@ class NEPModel(nn.Module):
         Ei = self.forward(rij_rad, rij_ang, pi_rad, pj_rad,
                           pi_ang, pj_ang, atom_types, N,
                           backend=backend, spins=spins,
-                          rij_spin=rij_spin, pi_spin=pi_spin, pj_spin=pj_spin)
+                          rij_spin=rij_spin, pi_spin=pi_spin, pj_spin=pj_spin,
+                          include_baseline=include_baseline)
 
         if self.has_spin_wall:
             e_wall, _ = compute_spin_wall(
@@ -619,9 +621,6 @@ class NEPModel(nn.Module):
 
         Fp = Fp * self.q_scaler  # absorb q_scaler into Fp
         Ei = Ei - self.b1  # subtract shared output bias
-        if self.energy_baseline is not None:
-            Ei = Ei + self.energy_baseline[batch["atom_types"]]
-
         return Ei, Fp
 
     def _cached_core(self, batch, need_forces=True, need_virial=False,
@@ -771,7 +770,8 @@ class NEPModel(nn.Module):
 
     def compute_properties_cached(self, batch, need_forces=True, need_virial=False,
                                    backend: str = "loop", core_fn=None,
-                                   create_graph: Optional[bool] = None):
+                                   create_graph: Optional[bool] = None,
+                                   include_baseline: bool = True):
         """Compute energy, forces, virial using precomputed basis.
 
         Uses fully analytical force computation — no create_graph=True needed.
@@ -791,6 +791,8 @@ class NEPModel(nn.Module):
             need_mforce, need_tau = batch.get('need_mforce',False), batch.get('need_tau',False)
             ei, forces, virial, mforces = core(batch,need_forces=need_forces,
                 need_virial=need_virial,backend=backend,need_mforce=need_mforce,need_tau=need_tau)
+            if include_baseline:
+                ei = ei + self.energy_baseline[batch['atom_types']]
             etot = ei.new_zeros(batch['num_structures']).index_add(0,batch['struct_idx'],ei)
             result = dict(Ei=ei,Etot=etot)
             derivative_graph = self.training if create_graph is None else create_graph
@@ -812,6 +814,8 @@ class NEPModel(nn.Module):
         core = core_fn if core_fn is not None else self._cached_core
         Ei, forces, virial = core(batch, need_forces=need_forces,
                                   need_virial=need_virial, backend=backend)
+        if include_baseline:
+            Ei = Ei + self.energy_baseline[batch["atom_types"]]
 
         Etot = torch.zeros(batch["num_structures"], dtype=dtype, device=device)
         Etot.scatter_add_(0, batch["struct_idx"], Ei)

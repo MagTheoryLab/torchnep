@@ -204,10 +204,10 @@ class CompiledAutogradForce:
             h = torch.tanh(torch.bmm(q_scaled.unsqueeze(1), W0).squeeze(1)
                            - B0)
         Ei = (h * W1).sum(-1)
-        return Ei - pd["b1"] + pd["energy_baseline"][atom_types]
+        return Ei - pd["b1"]
 
     def _raw(self, pvals, rij_rad, rij_ang, pi_rad, pj_rad, pi_ang, pj_ang,
-             atom_types):
+             atom_types, *, include_baseline=True):
         pd = dict(zip(self.pkeys, pvals))
         N = atom_types.shape[0]
         rr = rij_rad.detach().requires_grad_(True)
@@ -236,6 +236,8 @@ class CompiledAutogradForce:
         forces, virial = ops.accumulate_forces_virial(
             N, pi_rad, pj_rad, rr, gr, pi_ang, pj_ang, ra, ga,
             rr.dtype, rr.device)
+        if include_baseline:
+            Ei = Ei + pd["energy_baseline"][atom_types]
         return Ei, forces, virial
 
     # -- tracing --------------------------------------------------------------
@@ -272,7 +274,7 @@ class CompiledAutogradForce:
             return
         # Trace a plain closure — make_fx on the bound method would count
         # ``self`` as an input.
-        fn = lambda *a: self._raw(*a)
+        fn = lambda *a: self._raw(*a, include_baseline=False)
         # The optional structural-center CUDA custom Function calls a native
         # extension that cannot consume make_fx FakeTensors with symbolic
         # sizes.  Trace the equivalent pure-Torch contraction here; the flag
@@ -301,7 +303,10 @@ class CompiledAutogradForce:
                            pi_ang, pj_ang, atom_types, N,
                            struct_idx, num_structures,
                            need_forces=True, need_virial=False,
-                           backend: str = "bmm"):
+                           backend: str = "bmm", spins=None,
+                           need_mforce=False, need_tau=False,
+                           rij_spin=None, pi_spin=None, pj_spin=None,
+                           include_baseline: bool = True):
         """Same signature/result dict as ``NEPModel.compute_properties``.
 
         The compiled graph always evaluates forces+virial (the graph is
@@ -312,12 +317,15 @@ class CompiledAutogradForce:
             return self.model.compute_properties(
                 rij_rad, rij_ang, pi_rad, pj_rad, pi_ang, pj_ang,
                 atom_types, N, struct_idx, num_structures,
-                need_forces=False, need_virial=need_virial, backend=backend)
+                need_forces=False, need_virial=need_virial, backend=backend,
+                include_baseline=include_baseline)
 
         args = (self._pvals(), rij_rad, rij_ang, pi_rad, pj_rad,
                 pi_ang, pj_ang, atom_types)
         self._ensure_compiled(args)
         Ei, forces, virial = self._compiled(*args)
+        if include_baseline:
+            Ei = Ei + self.model.energy_baseline[atom_types]
 
         dtype, device = rij_rad.dtype, rij_rad.device
         Etot = torch.zeros(num_structures, dtype=dtype, device=device)
