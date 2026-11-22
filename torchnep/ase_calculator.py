@@ -72,10 +72,9 @@ class NEP(Calculator):
         round-off, ``"float32"`` is faster.
     device : str or torch.device
         Torch device, e.g. ``"cpu"`` (default) or ``"cuda"``.
-    spin_wall_high, spin_wall_low : sequence of float, optional
-        Inference-only threshold/stiffness overrides, passed to NEPCalculator.
-    **kwargs
-        Forwarded to ``ase.calculators.calculator.Calculator`` (e.g. ``label``).
+    spin_wall : sequence of float, optional
+        Numeric lower/upper wall override as one shared group or one group
+        per element. Use `(0, 0, 0, 0)` to disable both walls.
 
     Notes
     -----
@@ -92,11 +91,12 @@ class NEP(Calculator):
 
     def __init__(self, model_file, dtype="float64", device="cpu",
                  tiled="auto", block_size="auto", compile=False, *,
-                 spin_wall_high=None, spin_wall_low=None, **kwargs):
+                 spin_wall=None, **kwargs):
+        if any(key.startswith("spin_wall_") for key in kwargs):
+            raise TypeError("use the single spin_wall argument")
         super().__init__(**kwargs)
         self.nep = _NEPCore(model_file, dtype=_resolve_dtype(dtype),
-                            device=device, spin_wall_high=spin_wall_high,
-                            spin_wall_low=spin_wall_low)
+                            device=device, spin_wall=spin_wall)
         # tiled: memory-bounded analytical inference for large cells.
         #   True   -> always tile;  False -> never (autograd path);
         #   "auto" -> tile once the system exceeds ``tiled_threshold`` atoms.

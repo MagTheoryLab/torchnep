@@ -88,21 +88,18 @@ class NEPCalculator:
         Precision (default: float64 for accuracy).
     device : str or torch.device
         Compute device (default: 'cpu').
-    spin_wall_high, spin_wall_low : sequence of float, optional
-        Inference-only wall overrides as a threshold/stiffness pair or one
-        pair per element. Use `(0, 0)` to disable a wall stored in the file.
+    spin_wall : sequence of float, optional
+        Override both walls with a numeric lower/upper group, shared across
+        active spin types or one group per element. Use `(0, 0, 0, 0)` to turn
+        off the walls stored in the file.
     """
 
-    def __init__(self, model_file: str, dtype=torch.float64, device="cpu", *,
-                 spin_wall_high=None, spin_wall_low=None):
+    def __init__(self, model_file: str, dtype=torch.float64, device="cpu", *, spin_wall=None):
         self.dtype = dtype
         self.device = torch.device(device)
-        overrides = {key: value for key, value in (
-            ("spin_wall_high", spin_wall_high), ("spin_wall_low", spin_wall_low))
-            if value is not None}
-        self._load_model(model_file, overrides)
+        self._load_model(model_file, spin_wall)
 
-    def _load_model(self, path, wall_overrides):
+    def _load_model(self, path, spin_wall):
         from .model import NEPModel
         from .spin_schema import normalize_spin_config, read_nep_model
         config, _, _ = read_nep_model(path)
@@ -110,10 +107,11 @@ class NEPCalculator:
         with torch.random.fork_rng(devices=[]):
             model = NEPModel(config).to(dtype=self.dtype, device=self.device)
         model.load_weights_from_nep_txt(path)
-        if wall_overrides:
-            config.update(wall_overrides)
-            config["_explicit"] = config["_explicit"] | wall_overrides.keys()
-            model._set_spin_walls(normalize_spin_config(config), dtype=self.dtype, device=self.device)
+        if spin_wall is not None:
+            config["spin_wall"] = spin_wall
+            config["_explicit"] = config["_explicit"] | {"spin_wall"}
+            config = normalize_spin_config(config, allow_wall_auto=False)
+            model._set_spin_walls(config, dtype=self.dtype, device=self.device)
         model.requires_grad_(False)
         names = ("num_types", "type_names", "rc_radial", "rc_angular", "n_max_radial", "n_max_angular",
                  "basis_size_radial", "basis_size_angular", "num_neurons", "l_max_3b", "has_q_222",
@@ -123,7 +121,7 @@ class NEPCalculator:
                  "spin_order", "spin_soc", "spin_compress", "spin_basis_size", "spin_l_max", "spin_cutoff",
                  "spin_cutoff_by_type", "spin_cutoff_pair", "spin_has_typewise_cutoff", "spin_dof_type_active",
                  "spin_wall_high_s", "spin_wall_high_k", "spin_wall_low_s", "spin_wall_low_k",
-                 "has_spin_wall_high", "has_spin_wall_low", "has_spin_wall",
+                 "has_spin_wall",
                  "_spin_wall_high_s", "_spin_wall_high_k", "_spin_wall_low_s", "_spin_wall_low_k",
                  "spin_descriptor", "spin_dim", "energy_baseline", "q_scaler", "_c3b", "_c4b", "_c5b", "_c4b2")
         for name in names:

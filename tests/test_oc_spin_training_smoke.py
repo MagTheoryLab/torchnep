@@ -245,6 +245,32 @@ def test_two_rank_oc_training_smoke(tmp_path):
     assert "one replicated complete group per ordinary optimizer step" in log
 
 
+def test_spin_wall_checkpoint_resume(tmp_path):
+    config, xyz, _ = _write_case(tmp_path)
+    text = config.read_text().replace("lambda_spin_response 0.1", "lambda_spin_response 0")
+    config.write_text(text + "spin_wall auto 0.25 1  2 3\n")
+    output = tmp_path / "model"
+
+    def run(restart):
+        train_nep(str(config), str(xyz), output_dir=str(output), device="cpu",
+                  precision="float64", restart=restart, prediction_interval=0, run_seed=7)
+
+    def wall_line():
+        return next(line for line in (output / "nep_final.txt").read_text().splitlines()
+                    if line.startswith("spin_wall "))
+
+    run(False)
+    initial_wall = wall_line()
+    for epoch, wall in ((3, "spin_wall auto 10 99  2 3\n"), (4, "")):
+        config.write_text(text.replace("epoch 2", f"epoch {epoch}") + wall)
+        run(True)
+        assert wall_line() == initial_wall
+
+    config.write_text(text.replace("epoch 2", "epoch 5") + "spin_wall 0 0 0 0\n")
+    with pytest.raises(ValueError, match="conflicts with the spin checkpoint"):
+        run(True)
+
+
 @pytest.mark.parametrize("streamed", [False, True])
 @pytest.mark.parametrize("auto_wall", [False, True])
 def test_two_rank_spin_q_scaler_excludes_padding(tmp_path, streamed, auto_wall):
@@ -256,7 +282,7 @@ def test_two_rank_spin_q_scaler_excludes_padding(tmp_path, streamed, auto_wall):
     text = config.read_text().replace("type 1 Fe", "type 3 O Fe Bi") + "\nspin_type Fe\n"
     if auto_wall:
         text = text.replace("lambda_spin_response 0.1", "lambda_spin_response 0")
-        text += "spin_wall_high auto 0.5 2\nspin_wall_low auto 0.25 1\n"
+        text += "spin_wall auto 0.25 1  auto 0.5 2\n"
         # Put independent extrema in two training frames and an outlier in validation.
         for data, changes in ((xyz, [(0, 2.0), (1, .75)]), (valid, [(0, 8.0)])):
             rows = data.read_text().splitlines()
@@ -270,7 +296,7 @@ def test_two_rank_spin_q_scaler_excludes_padding(tmp_path, streamed, auto_wall):
         valid_file = str(valid)
         high, low = [2.5], [.5]
     else:
-        text += "spin_wall_high 0 0 .95 2 0 0\nspin_wall_low 0 0 .5 1 0 0\n"
+        text += "spin_wall 0 0 0 0  .5 1 .95 2  0 0 0 0\n"
         valid_file = None
         high, low = [.95], [.5]
     config.write_text(text)

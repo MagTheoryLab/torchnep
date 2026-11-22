@@ -1,6 +1,7 @@
 """The sole magnetic protocol: GPUMD c516 model nep_spin / spin_version 1."""
 
 import math
+import re
 from pathlib import Path
 
 import numpy as np
@@ -18,49 +19,68 @@ def normalize_spin_cutoff(values, num_types):
     return cutoffs
 
 
-def _parse_auto_spin_wall(values, name):
-    if (isinstance(values, (list, tuple)) and len(values) == 3
-            and isinstance(values[0], str) and values[0].lower() == "auto"):
-        margin, stiffness = float(values[1]), float(values[2])
-        if (not (math.isfinite(margin) and math.isfinite(stiffness))
-                or margin < 0.0 or stiffness < 0.0):
-            raise ValueError(f"{name} auto requires finite non-negative <margin> <k>")
-        return (margin, stiffness)
-    return None
+_OFF_WALL = (0.0, 0.0)
+_WALL_NUMBER = re.compile(r"[+-]?([0-9]+[.]?[0-9]*|[.][0-9]+)(?:[eE][+-]?[0-9]+)?")
 
 
-def normalize_spin_wall(values, num_types, active_mask, name):
-    """Normalize spin_wall_high / spin_wall_low into per-type (s, k) lists."""
-    if values is None or _parse_auto_spin_wall(values, name) is not None:
-        return [0.0] * num_types, [0.0] * num_types
-    nums = [float(value) for value in values]
-    if any(not math.isfinite(value) or value < 0.0 for value in nums):
-        raise ValueError(f"{name} values must be finite and non-negative")
-    if len(nums) == 2:
-        s_val, k_val = nums
-        if k_val == 0.0:
-            return [0.0] * num_types, [0.0] * num_types
-        if k_val > 0.0 and s_val <= 0.0:
-            raise ValueError(f"{name} requires positive threshold when stiffness > 0")
-        s_list = [s_val if active else 0.0 for active in active_mask]
-        k_list = [k_val if active else 0.0 for active in active_mask]
-        return s_list, k_list
-    if len(nums) == 2 * num_types:
-        s_list = nums[0::2]
-        k_list = nums[1::2]
-        for idx, (s_val, k_val, active) in enumerate(zip(s_list, k_list, active_mask)):
-            if k_val > 0.0:
-                if not active:
-                    raise ValueError(f"{name} stiffness must be 0 for inactive spin type index {idx}")
-                if s_val <= 0.0:
-                    raise ValueError(f"{name} requires positive threshold when stiffness > 0")
-            else:
-                s_list[idx] = 0.0
-        return s_list, k_list
-    raise ValueError(
-        f"{name} requires 2 values (<s_bound> <k>) or {2 * num_types} values "
-        f"(one <s_bound> <k> pair per element type)"
-    )
+def _wall_number(value):
+    parsed = float(value)
+    if isinstance(value, str):
+        match = _WALL_NUMBER.fullmatch(value)
+        if not match or (parsed == 0 and match[1].strip("0.")):
+            raise ValueError("invalid GPUMD numeric token")
+    return parsed
+
+
+def _parse_spin_wall(values, active, *, allow_auto=True):
+    if values is None:
+        return [(_OFF_WALL, _OFF_WALL)] * len(active)
+    groups = []
+    index = 0
+    while index < len(values):
+        group = []
+        for _ in range(2):
+            try:
+                bound = values[index]
+                index += 1
+                auto = bound == "auto"
+                if auto:
+                    if not allow_auto:
+                        raise ValueError("spin_wall auto is only allowed in training input")
+                    bound = values[index]
+                    index += 1
+                stiffness = values[index]
+                index += 1
+            except IndexError:
+                raise ValueError("spin_wall requires a lower and an upper wall in each group") from None
+            try:
+                bound, stiffness = _wall_number(bound), _wall_number(stiffness)
+            except (TypeError, ValueError):
+                raise ValueError("spin_wall requires finite non-negative bounds, margins, and stiffnesses") from None
+            if not all(math.isfinite(v) and v >= 0 for v in (bound, stiffness)):
+                raise ValueError("spin_wall requires finite non-negative bounds, margins, and stiffnesses")
+            if stiffness and not auto and not bound:
+                raise ValueError("spin_wall requires a positive threshold when stiffness is nonzero")
+            side = ("auto", bound, stiffness) if auto else (bound, stiffness)
+            group.append(side if stiffness else _OFF_WALL)
+        groups.append(tuple(group))
+    shared = len(groups) == 1
+    if shared:
+        groups *= len(active)
+    elif len(groups) != len(active):
+        raise ValueError("spin_wall requires one shared group or one group per element")
+    for i, (low, high) in enumerate(groups):
+        if not active[i]:
+            if not shared and (low[-1] or high[-1]):
+                raise ValueError("spin_wall can only be enabled for active spin types")
+            groups[i] = (_OFF_WALL, _OFF_WALL)
+        elif len(low) == len(high) == 2 and low[1] and high[1] and low[0] >= high[0]:
+            raise ValueError("spin_wall lower threshold must be below the upper threshold")
+    return groups
+
+
+def _flatten_spin_walls(groups):
+    return [value for group in groups for side in group for value in side]
 
 
 def compute_spin_wall(spins, atom_types, hi_s, hi_k, lo_s, lo_k):
@@ -102,10 +122,11 @@ def compute_spin_wall(spins, atom_types, hi_s, hi_k, lo_s, lo_k):
     return e_hi + e_lo, mf_hi + mf_lo
 
 
-def normalize_spin_config(config):
+def normalize_spin_config(config, *, allow_wall_auto=True):
     config = dict(config)
     config.setdefault("_explicit", set(config))
-    retired = {"spin_descriptor", "spin_dof_type", "spin_env_type", "spin_curriculum"} & config.keys()
+    retired = {"spin_descriptor", "spin_dof_type", "spin_env_type", "spin_curriculum",
+               "spin_wall_high", "spin_wall_low"} & config.keys()
     if retired or config.get("spin_mode", 0) not in (0, 1):
         raise ValueError("unsupported spin configuration; use model nep_spin, spin_version 1, spin_type")
     kind = config.get("model", "nep")
@@ -116,7 +137,7 @@ def normalize_spin_config(config):
     spin_keys = {
         "spin_version", "spin_basis_size", "spin_compress", "spin_l_max",
         "spin_order", "spin_soc", "spin_cutoff", "spin_type",
-        "spin_wall_high", "spin_wall_low",
+        "spin_wall",
     }
     explicit = config.get("_explicit", set(config))
     if not config["spin_mode"]:
@@ -124,13 +145,7 @@ def normalize_spin_config(config):
             raise ValueError("spin parameters require model nep_spin")
         config["spin_cutoff"] = [config["cutoff_radial"], config["cutoff_angular"]]
         config["spin_cutoff_by_type"] = [config["cutoff_radial"]]*config["num_types"]
-        zeros = [0.0] * config["num_types"]
-        config["spin_wall_high_s"] = list(zeros)
-        config["spin_wall_high_k"] = list(zeros)
-        config["spin_wall_low_s"] = list(zeros)
-        config["spin_wall_low_k"] = list(zeros)
-        config["spin_wall_high_auto"] = None
-        config["spin_wall_low_auto"] = None
+        config["_spin_wall_groups"] = _parse_spin_wall(None, [False] * config["num_types"])
         return config
     if config.setdefault("spin_version", 1) != 1:
         raise ValueError("only spin_version 1 is supported")
@@ -164,59 +179,46 @@ def normalize_spin_config(config):
         raise ValueError("spin_type requires distinct declared element names")
     active_set = set(config["type_names"] if names is None else names)
     active_mask = [name in active_set for name in config["type_names"]]
-    config["spin_wall_high_auto"] = _parse_auto_spin_wall(
-        config.get("spin_wall_high"), "spin_wall_high"
-    )
-    config["spin_wall_low_auto"] = _parse_auto_spin_wall(
-        config.get("spin_wall_low"), "spin_wall_low"
-    )
-    hi_s, hi_k = normalize_spin_wall(
-        config.get("spin_wall_high"), config["num_types"], active_mask, "spin_wall_high"
-    )
-    lo_s, lo_k = normalize_spin_wall(
-        config.get("spin_wall_low"), config["num_types"], active_mask, "spin_wall_low"
-    )
-    for idx, (sl, kl, sh, kh) in enumerate(zip(lo_s, lo_k, hi_s, hi_k)):
-        if kl > 0.0 and kh > 0.0 and sl >= sh:
-            raise ValueError(
-                f"spin_wall_low threshold ({sl}) must be strictly less than "
-                f"spin_wall_high threshold ({sh}) for element index {idx}"
-            )
-    config["spin_wall_high_s"] = hi_s
-    config["spin_wall_high_k"] = hi_k
-    config["spin_wall_low_s"] = lo_s
-    config["spin_wall_low_k"] = lo_k
+    config["_spin_wall_groups"] = _parse_spin_wall(config.get("spin_wall"), active_mask,
+                                                   allow_auto=allow_wall_auto)
     if config["l_max"][0] < 1:
         raise ValueError("nep_spin requires structural angular descriptors")
     return config
 
 
-def resolve_auto_spin_walls(config, frames, *, reduce_device=None):
-    """Resolve auto walls from training frames, optionally across DDP shards."""
-    hi_auto = config.get("spin_wall_high_auto")
-    lo_auto = config.get("spin_wall_low_auto")
-    if not config.get("spin_mode", 0) or (hi_auto is None and lo_auto is None):
+def resolve_spin_walls(config, frames=(), *, reduce_device=None, saved=None):
+    """Resolve training walls from frame extrema on fresh runs or saved numeric values on resume."""
+    if not config["spin_mode"]:
         return config
-    config = dict(config)
-    type_names = config["type_names"]
-    num_types = config["num_types"]
-    type_index = {name: i for i, name in enumerate(type_names)}
-    active_names = set(type_names if config.get("spin_type") is None else config["spin_type"])
-    active_mask = [name in active_names for name in type_names]
+    groups = config["_spin_wall_groups"]
+    if saved is not None:
+        if len(saved) != 4 * config["num_types"]:
+            raise ValueError("checkpoint has malformed spin_wall metadata")
+        active = set(config.get("spin_type") or config["type_names"])
+        saved_groups = _parse_spin_wall(saved, [t in active for t in config["type_names"]],
+                                        allow_auto=False)
+        if "spin_wall" in config:
+            for group, stored in zip(groups, saved_groups):
+                if any(len(side) == 2 and side != old for side, old in zip(group, stored)):
+                    raise ValueError("spin_wall in nep.in conflicts with the spin checkpoint")
+        return normalize_spin_config(dict(config, spin_wall=_flatten_spin_walls(saved_groups)))
 
-    s_min = [float("inf")] * num_types
-    s_max = [float("-inf")] * num_types
+    if not any(len(side) == 3 for group in groups for side in group):
+        return config
+    num_types = config["num_types"]
+    active = set(config.get("spin_type") or config["type_names"])
+    active_indices = {name: i for i, name in enumerate(config["type_names"]) if name in active}
+    s_min = [math.inf] * num_types
+    s_max = [-math.inf] * num_types
     for frame in frames:
-        spins = np.asarray(frame["spins"], dtype=np.float64)
-        norms = np.linalg.norm(spins, axis=-1)
-        for sp, m in zip(frame["species"], norms):
-            idx = type_index.get(sp)
-            if idx is not None and active_mask[idx]:
-                val = float(m)
-                if val < s_min[idx]:
-                    s_min[idx] = val
-                if val > s_max[idx]:
-                    s_max[idx] = val
+        x, y, z = np.asarray(frame["spins"], dtype=np.float64).T
+        norms = np.hypot(np.hypot(x, y), z)
+        for sp, magnitude in zip(frame["species"], norms):
+            idx = active_indices.get(sp)
+            if idx is not None:
+                magnitude = float(magnitude) if math.isfinite(magnitude) else math.inf
+                s_min[idx] = min(s_min[idx], magnitude)
+                s_max[idx] = max(s_max[idx], magnitude)
 
     if reduce_device is not None:
         # Negate minima so both extrema fit in one MAX collective.
@@ -226,20 +228,22 @@ def resolve_auto_spin_walls(config, frames, *, reduce_device=None):
         neg_min, s_max = stats.tolist()
         s_min = [-value for value in neg_min]
 
-    for key, auto, extrema, sign in (
-        ("spin_wall_high", hi_auto, s_max, 1),
-        ("spin_wall_low", lo_auto, s_min, -1),
-    ):
-        if auto is None:
-            continue
-        margin, stiffness = auto
-        pairs = []
-        for observed in extrema:
-            bound = observed + sign * margin
-            pairs.extend((bound, stiffness) if math.isfinite(observed)
-                         and bound > 0.0 and stiffness > 0.0 else (0.0, 0.0))
-        config[key] = pairs
-    return normalize_spin_config(config)
+    if math.inf in s_max:
+        raise ValueError("cannot resolve spin_wall auto from a non-finite training moment")
+    resolved = []
+    for group, minimum, maximum in zip(groups, s_min, s_max):
+        for side, observed, sign in zip(group, (minimum, maximum), (-1, 1)):
+            if len(side) == 2:
+                resolved.extend(side)
+            elif minimum == math.inf:
+                resolved.extend(_OFF_WALL)
+            else:
+                _, margin, stiffness = side
+                bound = observed + sign * margin
+                if not math.isfinite(bound):
+                    raise ValueError("spin_wall auto produced a non-finite threshold")
+                resolved.extend((bound, stiffness) if bound > 0 else _OFF_WALL)
+    return normalize_spin_config(dict(config, spin_wall=resolved))
 
 
 def slim_type_config(config, keep):
@@ -252,9 +256,8 @@ def slim_type_config(config, keep):
         result["spin_type"] = [name for name in active if name in keep]
         if config["spin_mode"] and not result["spin_type"]:
             raise ValueError("slim_types removed every active spin_type")
-    for key in ("spin_wall_high", "spin_wall_low"):
-        if key in config and config.get(f"{key}_auto") is None:
-            result[key] = [config[f"{key}_{field}"][i] for i in indices for field in ("s", "k")]
+    if "spin_wall" in config:
+        result["spin_wall"] = _flatten_spin_walls(config["_spin_wall_groups"][i] for i in indices)
     return normalize_spin_config(result)
 
 
@@ -312,7 +315,7 @@ def read_nep_model(path):
     spin = fields.get("model") == ["nep_spin"]
     if spin:
         required |= {"spin_version", "spin_basis_size", "spin_l_max", "spin_compress", "spin_cutoff", "spin_order", "spin_soc", "spin_scaler", "energy_reference"}
-    optional = {"zbl", "energy_reference"} | ({"spin_type", "spin_wall_high", "spin_wall_low"} if spin else set())
+    optional = {"zbl", "energy_reference"} | ({"spin_type", "spin_wall"} if spin else set())
     if required - fields.keys() or fields.keys() - required - optional:
         raise ValueError("missing or unknown model metadata: " + str(sorted((required-fields.keys()) | (fields.keys()-required-optional))))
     if fields["format_version"] != ['1'] or fields["model"] not in (['nep'], ['nep_spin']):
@@ -325,9 +328,9 @@ def read_nep_model(path):
             widths[key] = (1,)
     if "energy_reference" in fields:
         widths["energy_reference"] = (int(header[1]),)
-    for key in ("spin_wall_high", "spin_wall_low"):
-        if key in fields:
-            widths[key] = (2 * int(header[1]),)
+    if "spin_wall" in fields:
+        if len(fields["spin_wall"]) != 4 * int(header[1]):
+            raise ValueError("model spin_wall requires four numeric values per element")
     if any(len(fields[key]) not in sizes for key, sizes in widths.items()):
         raise ValueError("malformed model metadata width")
     if blocks.keys() != {"parameters", "q_scaler"} or (blocks['q_scaler'] <= 0).any():
@@ -347,9 +350,8 @@ def read_nep_model(path):
         config['spin_cutoff'] = list(map(float, fields['spin_cutoff']))
     if 'spin_type' in fields:
         config['spin_type'] = fields['spin_type']
-    for key in ('spin_wall_high', 'spin_wall_low'):
-        if key in fields:
-            config[key] = list(map(float, fields[key]))
+    if 'spin_wall' in fields:
+        config['spin_wall'] = fields['spin_wall']
     baseline = np.asarray(fields.get('energy_reference', [0]*int(header[1])), dtype=np.float64)
     if not np.isfinite(baseline).all():
         raise ValueError("energy_reference must be finite")
@@ -360,7 +362,10 @@ def read_nep_model(path):
         config['zbl'] = zbl[1]
         if len(zbl) == 3:
             config['typewise_cutoff_zbl_factor'] = zbl[2]
-    return normalize_spin_config(config), blocks, baseline
+    config = normalize_spin_config(config, allow_wall_auto=False)
+    if "spin_wall" in config:
+        config["spin_wall"] = _flatten_spin_walls(config["_spin_wall_groups"])
+    return config, blocks, baseline
 
 
 def load_nep_weights(model, path):
@@ -378,15 +383,15 @@ def load_nep_weights(model, path):
         expected.update(spin_version=1, spin_compress=model.spin_compress,
                         spin_l_max=model.spin_l_max, spin_order=model.spin_order,
                         spin_soc=model.spin_soc, spin_cutoff_by_type=model.spin_cutoff_by_type,
-                        spin_wall_high_s=model.spin_wall_high_s, spin_wall_high_k=model.spin_wall_high_k,
-                        spin_wall_low_s=model.spin_wall_low_s, spin_wall_low_k=model.spin_wall_low_k)
+                        _spin_wall_groups=model._spin_wall_groups)
         file_types = config.get('spin_type', model.type_names)
         expected_types = [name for i, name in enumerate(model.type_names) if model.spin_dof_type_active[i]]
         if set(file_types) != set(expected_types):
             raise ValueError('spin_type does not match target config')
     for key, value in expected.items():
         if config.get(key) != value:
-            raise ValueError(f'{key.removesuffix("_by_type")} does not match target config')
+            name = "spin_wall" if key == "_spin_wall_groups" else key.removesuffix("_by_type")
+            raise ValueError(f'{name} does not match target config')
     lmax = (config['l_max'] + [0]*7)[:7]
     lmax = [lmax[0]] + [int(value > 0) for value in lmax[1:]]
     if lmax != [model.l_max_3b, model.has_q_222, model.has_q_1111, model.has_q_112, model.has_q_123, model.has_q_233, model.has_q_134]:
@@ -435,12 +440,9 @@ def save_nep_model(model, path, max_radial, max_angular):
                       f'spin_order {model.spin_order}', f'spin_soc {model.spin_soc}', 'spin_scaler 1',
                       'spin_cutoff ' + ' '.join(map(str, model.spin_cutoff_by_type)),
                       'spin_type ' + ' '.join(name for i, name in enumerate(model.type_names) if model.spin_dof_type_active[i])])
-        if model.has_spin_wall_high:
-            pairs = [v for pair in zip(model.spin_wall_high_s, model.spin_wall_high_k) for v in pair]
-            lines.append('spin_wall_high ' + ' '.join(f'{v:.17g}' for v in pairs))
-        if model.has_spin_wall_low:
-            pairs = [v for pair in zip(model.spin_wall_low_s, model.spin_wall_low_k) for v in pair]
-            lines.append('spin_wall_low ' + ' '.join(f'{v:.17g}' for v in pairs))
+        if model.has_spin_wall:
+            values = _flatten_spin_walls(model._spin_wall_groups)
+            lines.append('spin_wall ' + ' '.join(f'{v:.17g}' for v in values))
     tensors = []
     for net in model.fitting_nets:
         tensors.extend((net.w0.T, net.b0, net.w1))

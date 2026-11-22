@@ -180,7 +180,7 @@ from .train import (
     _save_checkpoint, _load_checkpoint,
     _restore_scheduler_state,
     _trim_loss_log, _accumulate_true_loss_sums,
-    _load_finetune_weights,
+    _load_finetune_weights, _read_resume_metadata,
     evaluate_generator_curves,
     _make_optimizer, _make_lr_scheduler, _scheduler_step,
     _compile_check, _quiet_compile_logs, _maybe_enable_tf32,
@@ -434,12 +434,9 @@ def train_nep_sharded(
         resume_ckpt = resume_from
     elif restart and os.path.exists(ckpt_path) and finetune_from is None:
         resume_ckpt = ckpt_path
+    resume_signature = None
     if resume_ckpt is not None:
-        _saved_seed = torch.load(resume_ckpt, map_location="cpu",
-                                 weights_only=False).get("run_seed")
-        if _saved_seed is None:
-            raise ValueError("checkpoint is missing run_seed")
-        run_seed = _saved_seed
+        run_seed, resume_signature = _read_resume_metadata(resume_ckpt)
 
     # rank 0 owns the seed (picks a random one when run_seed is None) and
     # broadcasts it so every replica seeds identically — the DDP wrapper later
@@ -715,12 +712,6 @@ def train_nep_sharded(
         validate_spin_frames(contract_train_frames, "training")
         if contract_valid_frames is not None:
             validate_spin_frames(contract_valid_frames, "validation")
-    resolved_config = resolve_training_spin_walls(
-        orig_config, contract_train_frames, _log,
-        reduce_device=bcast_dev if streamed else None)
-    if resolved_config is not orig_config:
-        orig_config = resolved_config
-        config = orig_config if _slim_keep is None else slim_type_config(orig_config, _slim_keep)
     if valid_file is not None and not streamed:
         validate_response_group_disjoint(frames, valid_frames)
     response_loss_weight = float(config.get("lambda_spin_response", 0.0))
@@ -771,6 +762,17 @@ def train_nep_sharded(
                  f"(removing: {removed})")
         else:
             _log("  slim_types: all types present in data, nothing to remove")
+
+    if resume_ckpt is not None:
+        config = resolve_training_spin_walls(config, contract_train_frames, _log,
+                                             signature=resume_signature)
+    else:
+        resolved_config = resolve_training_spin_walls(
+            orig_config, contract_train_frames, _log,
+            reduce_device=bcast_dev if streamed else None)
+        if resolved_config is not orig_config:
+            orig_config = resolved_config
+            config = orig_config if _slim_keep is None else slim_type_config(orig_config, _slim_keep)
 
     energy_baseline_values = None
     if resume_ckpt is None and (finetune_from is None or not config.get("spin_mode")):

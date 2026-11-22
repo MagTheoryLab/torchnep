@@ -31,7 +31,7 @@ from .constants import (
 from . import ops
 from .spin_schema import (normalize_spin_config, spin_projection_parameters,
                           read_nep_model, load_nep_weights, save_nep_model,
-                          compute_spin_wall)
+                          compute_spin_wall, _flatten_spin_walls)
 from .magnetic_polynomial import MagneticPolynomialDescriptor
 
 
@@ -245,17 +245,18 @@ class NEPModel(nn.Module):
         self.register_buffer("_c4b2", torch.tensor(C4B2))
 
     def _set_spin_walls(self, config, *, dtype=torch.float64, device=None):
-        for key in ("spin_wall_high", "spin_wall_low"):
-            if config.get(f"{key}_auto") is not None:
-                raise ValueError(f"{key} auto requires training data; resolve it before loading a model")
-            for suffix in ("s", "k"):
-                name = f"{key}_{suffix}"
-                values = list(config[name])
+        groups = config["_spin_wall_groups"]
+        if any(len(side) == 3 for group in groups for side in group):
+            raise ValueError("spin_wall auto is only allowed in training input and must be resolved")
+        self._spin_wall_groups = groups
+        self.has_spin_wall = any(side[1] for group in groups for side in group)
+        for index, side in enumerate(("low", "high")):
+            for field, suffix in enumerate(("s", "k")):
+                name = f"spin_wall_{side}_{suffix}"
+                values = [group[index][field] for group in groups]
                 setattr(self, name, values)
                 self.register_buffer(f"_{name}", torch.tensor(values, dtype=dtype, device=device),
                                      persistent=False)
-            setattr(self, f"has_{key}", any(k > 0.0 for k in config[f"{key}_k"]))
-        self.has_spin_wall = self.has_spin_wall_high or self.has_spin_wall_low
 
     def architecture_signature(self):
         """Return the semantic architecture contract for binary checkpoints."""
@@ -298,16 +299,8 @@ class NEPModel(nn.Module):
                     if bool(self.spin_dof_type_active[index].item())
                 ],
             }
-            if self.has_spin_wall_high:
-                signature["spin"]["wall_high"] = [
-                    v for pair in zip(self.spin_wall_high_s, self.spin_wall_high_k)
-                    for v in pair
-                ]
-            if self.has_spin_wall_low:
-                signature["spin"]["wall_low"] = [
-                    v for pair in zip(self.spin_wall_low_s, self.spin_wall_low_k)
-                    for v in pair
-                ]
+            if self.has_spin_wall:
+                signature["spin"]["spin_wall"] = _flatten_spin_walls(self._spin_wall_groups)
         return signature
 
     @torch.no_grad()
@@ -944,16 +937,8 @@ def slim_model(model: NEPModel, keep_type_names: List[str]) -> NEPModel:
             "spin_type": [model.type_names[index] for index in keep_idx
                           if bool(model.spin_dof_type_active[index].item())],
         })
-        if model.has_spin_wall_high:
-            new_config["spin_wall_high"] = [
-                v for index in keep_idx
-                for v in (model.spin_wall_high_s[index], model.spin_wall_high_k[index])
-            ]
-        if model.has_spin_wall_low:
-            new_config["spin_wall_low"] = [
-                v for index in keep_idx
-                for v in (model.spin_wall_low_s[index], model.spin_wall_low_k[index])
-            ]
+        if model.has_spin_wall:
+            new_config["spin_wall"] = _flatten_spin_walls(model._spin_wall_groups[i] for i in keep_idx)
 
     dev = model.b1.device
     dtype = model.b1.dtype

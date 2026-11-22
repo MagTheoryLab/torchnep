@@ -124,19 +124,38 @@ The `Properties=...` schema declares column layout. TorchNEP recognizes:
 | `spin_cutoff` | radial cutoff | One value or one per element, each between 3 Å and the structural radial cutoff; pair cutoffs are arithmetic means |
 | `spin_soc` | `1` | Joint lattice/spin rotations (`1`) or independent rotations (`0`) |
 | `spin_type` | all types | Elements with independent spins; excluded types retain geometric environments |
-| `spin_wall_high` | off | Longitudinal upper wall. Threshold in μB, stiffness in eV/μB³ |
-| `spin_wall_low` | off | Longitudinal lower wall. Threshold in μB, stiffness in eV/μB |
+| `spin_wall` | off | Longitudinal moment walls, lower side first and upper side second |
 
-Each wall accepts one `threshold stiffness` pair for all spin-active elements
-or one pair per element in the `type` order. Zero stiffness disables that wall.
-The training input also accepts `spin_wall_high auto 0.5 2.0`. At the start of a
-run, the trainer sets each spin-active element's threshold to its maximum
-training moment plus 0.5 μB. A low wall with `auto` subtracts the margin from
-the training minimum and is disabled when the result is nonpositive.
-The calculation uses the training split, including all training shards in DDP.
-Exported thresholds are numeric.
-Exports with an enabled wall carry TorchNEP metadata that current GPUMD c516
-does not read. Existing c516 files without wall metadata load with both walls off.
+Use one `spin_wall` line. Each side takes `threshold stiffness` or, for
+training, `auto margin stiffness`. A shared group applies to all elements
+selected by `spin_type`. To set different walls, give one group per element in
+`type` order and use `0 0 0 0` for elements excluded by `spin_type`.
+
+```text
+# Shared numeric walls
+spin_wall 2.5 1.5  5.5 2.0
+
+# Alternatively, for type 3 Fe Co O and spin_type Fe Co
+spin_wall auto 0.2 1.5  3.5 2.0   0 0  auto 0.5 1.0   0 0 0 0
+```
+
+Thresholds and margins are in μB. Lower stiffness is in eV/μB and upper
+stiffness is in eV/μB³. Zero stiffness disables that side. Enabled thresholds
+must be positive, and an enabled lower threshold must be below an enabled
+upper threshold.
+
+On fresh training, the automatic lower threshold is the element's minimum
+moment magnitude minus its margin. The upper threshold is the maximum plus
+its margin. This uses the training split across all DDP ranks. An automatic
+side is disabled for an element with no training samples or a nonpositive
+resolved threshold. A resumed run uses the saved walls when the line is
+omitted. An `auto` side with positive stiffness reuses its saved values, and
+explicit numeric or disabled sides must agree with the checkpoint.
+
+An exported potential with enabled walls has one numeric `spin_wall` line
+with four values per element, in lower-threshold, lower-stiffness,
+upper-threshold, upper-stiffness order. A disabled side is stored as `0 0`.
+The metadata is omitted when both walls are disabled for every element.
 
 Select `model nep_spin` and `spin_version 1`. The C3/L2/O2 default has 34
 magnetic coordinates with SOC, 31 without SOC.
@@ -487,11 +506,12 @@ print(result["mforces"])  # -dE/dS
 print(result["tau"])      # S x mforce
 ```
 
-To add a wall at inference to an existing c516 spin potential, use
-`NEPCalculator("nep.txt", spin_wall_high=(6.12, 0.45))`. The ASE `NEP`
-calculator accepts the same keywords. An omitted keyword uses the value in
-the file, and `(0, 0)` disables that wall. The override applies to that
-calculator instance without rewriting the model file.
+To override the walls during prediction, use
+`NEPCalculator("nep.txt", spin_wall=(0, 0, 6.12, 0.45))`. This sets an upper
+wall and turns off the lower wall. The ASE `NEP` calculator and the dataset
+prediction functions accept the same `spin_wall` argument. Omit it to use the
+walls from the potential, or pass `(0, 0, 0, 0)` to turn both off. Prediction
+accepts numeric values only and leaves the potential file unchanged.
 
 ### ASE calculator
 

@@ -536,6 +536,8 @@ def predict_dataset(
     energy_key: str = "energy",
     output_descriptor: int = 0,
     chunk_atoms: int = None,
+    *,
+    spin_wall=None,
 ):
     """Run streamed, batched prediction on a full dataset and save GPUMD-format
     outputs.
@@ -548,6 +550,9 @@ def predict_dataset(
     size and device memory by the batch size — any dataset finishes on any
     machine, only the wall time differs. Outputs are identical to the former
     whole-dataset path.
+
+    ``spin_wall`` accepts a numeric override for both walls, using the same
+    lower/upper groups as ``NEPCalculator``. It defaults to the model values.
 
     Outputs (per-atom for energy and virial; per-atom raw for forces):
       - energy_train.out:  e_pred  e_target              (eV/atom, per frame)
@@ -597,7 +602,7 @@ def predict_dataset(
             print(msg, flush=True)
 
     t_total = time.time()
-    calc = NEPCalculator(model_file, dtype=dt, device=device)
+    calc = NEPCalculator(model_file, dtype=dt, device=device, spin_wall=spin_wall)
     backend = ops.resolve_backend("auto", num_types=calc.num_types,
                                   device_type=torch.device(device).type)
     # 1) Index the file (offsets + atom counts only; no parsing, O(n_frames) memory)
@@ -632,6 +637,8 @@ def predict_dataset_sharded(
     energy_key: str = "energy",
     output_descriptor: int = 0,
     chunk_atoms: int = None,
+    *,
+    spin_wall=None,
 ):
     """Multi-rank (multi-GPU / multi-node) version of :func:`predict_dataset`.
 
@@ -652,7 +659,8 @@ def predict_dataset_sharded(
     if world_size <= 1:
         return predict_dataset(model_file, xyz_file, output_dir=output_dir, dtype=dtype,
                                batch_size=batch_size, verbose=verbose, energy_key=energy_key,
-                               output_descriptor=output_descriptor, chunk_atoms=chunk_atoms)
+                               output_descriptor=output_descriptor, chunk_atoms=chunk_atoms,
+                               spin_wall=spin_wall)
     from .train import _default_alloc_conf
     from .train_sharded import _register_pg_atexit
     from .data import index_xyz
@@ -715,7 +723,7 @@ def predict_dataset_sharded(
          f"{world_size} ranks, ~{int(cum[-1]) // world_size} atoms each, "
          f"chunks of ~{chunk_atoms} atoms, energy label: {energy_key})")
 
-    calc = NEPCalculator(model_file, dtype=dt, device=device)
+    calc = NEPCalculator(model_file, dtype=dt, device=device, spin_wall=spin_wall)
     backend = ops.resolve_backend("auto", num_types=calc.num_types,
                                   device_type=torch.device(device).type)
     t_setup = time.time() - t_total          # dist init + index broadcast + model load

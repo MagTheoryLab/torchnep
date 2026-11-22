@@ -10,7 +10,7 @@ import torch
 from torchnep.data import parse_nep_in
 from torchnep.model import NEPModel, slim_model
 from torchnep.nep import NEPCalculator
-from torchnep.spin_schema import compute_spin_wall, read_nep_model
+from torchnep.spin_schema import compute_spin_wall, read_nep_model, resolve_spin_walls, slim_type_config
 from torchnep.train import StreamDataStore, preprocess_structures
 
 
@@ -41,64 +41,56 @@ def _write_input(path, extra="", types="3 Bi Fe O", spin_type="Fe"):
 
 
 def test_spin_wall_parsing_shorthand_and_per_type(tmp_path):
-    p1 = tmp_path / "shorthand.in"
-    _write_input(p1, "spin_wall_high 5.5 2.0\nspin_wall_low 2.5 1.5")
-    cfg1 = parse_nep_in(p1)
-    assert cfg1["spin_wall_high_s"] == [0.0, 5.5, 0.0]
-    assert cfg1["spin_wall_high_k"] == [0.0, 2.0, 0.0]
-    assert cfg1["spin_wall_low_s"] == [0.0, 2.5, 0.0]
-    assert cfg1["spin_wall_low_k"] == [0.0, 1.5, 0.0]
+    p = tmp_path / "nep.in"
+    _write_input(p, "spin_wall 2.5 1.5 5.5 2.0")
+    assert parse_nep_in(p)["_spin_wall_groups"] == [
+        ((0, 0), (0, 0)), ((2.5, 1.5), (5.5, 2)), ((0, 0), (0, 0)),
+    ]
 
-    p2 = tmp_path / "per_type.in"
-    _write_input(
-        p2,
-        "spin_wall_high 4.5 2.0 3.0 1.5\nspin_wall_low 1.5 1.0 0.8 0.5",
-        types="2 Fe Co",
-        spin_type="Fe Co",
-    )
-    cfg2 = parse_nep_in(p2)
-    assert cfg2["spin_wall_high_s"] == [4.5, 3.0]
-    assert cfg2["spin_wall_high_k"] == [2.0, 1.5]
-    assert cfg2["spin_wall_low_s"] == [1.5, 0.8]
-    assert cfg2["spin_wall_low_k"] == [1.0, 0.5]
+    _write_input(p, "spin_wall 1.5 1.0 4.5 2.0  0.8 0.5 3.0 1.5",
+                 types="2 Fe Ni", spin_type="Fe Ni")
+    assert parse_nep_in(p)["_spin_wall_groups"] == [
+        ((1.5, 1), (4.5, 2)), ((0.8, 0.5), (3, 1.5)),
+    ]
 
 
-def test_spin_wall_validation_errors(tmp_path):
-    # Non-spin model rejects spin_wall_*
-    non_spin = tmp_path / "non_spin.in"
-    non_spin.write_text("type 1 Fe\ncutoff 6 5\nspin_wall_high 5.5 2.0\n")
+@pytest.mark.parametrize(("line", "error"), [
+    ("spin_wall", "one shared group"),
+    ("spin_wall 0 0 auto 0.5", "requires a lower and an upper wall"),
+    ("spin_wall 0 0 0 0  0 0 0 0", "one shared group"),
+    ("spin_wall 0 0 auto 0.5 2  0 0 5.5 2  0 0 0 0", "active spin types"),
+    ("spin_wall 4 1 4 2", "lower threshold must be below"),
+    ("spin_wall 0 0 0 2", "positive threshold"),
+    ("spin_wall auto -0.5 2 0 0", "finite non-negative"),
+    ("spin_wall 0 0 nan 0", "finite non-negative"),
+    ("spin_wall 0 0 5 1e-999", "finite non-negative"),
+    ("spin_wall 0 0 1_000 1", "finite non-negative"),
+    ("spin_wall 0 0 0 0\nspin_wall 0 0 0 0", "duplicate model input"),
+    ("spin_wall_high 5.5 2", "unsupported O/C spin parameter"),
+    ("spin_wall_low 2 1", "unsupported O/C spin parameter"),
+])
+def test_invalid_spin_wall_input(tmp_path, line, error):
+    p = tmp_path / "nep.in"
+    _write_input(p, line)
+    with pytest.raises(ValueError, match=error):
+        parse_nep_in(p)
+
+
+def test_non_spin_rejects_wall(tmp_path):
+    p = tmp_path / "nep.in"
+    p.write_text("type 1 Fe\ncutoff 6 5\nspin_wall 0 0 5.5 2.0\n")
     with pytest.raises(ValueError, match="require model nep_spin"):
-        parse_nep_in(non_spin)
-
-    # Active stiffness on excluded spin_type
-    bad_inactive = tmp_path / "bad_inactive.in"
-    _write_input(bad_inactive, "spin_wall_high 5.5 1.0 5.5 2.0 0 0")
-    with pytest.raises(ValueError, match="inactive spin type"):
-        parse_nep_in(bad_inactive)
-
-    # s_lo >= s_hi
-    bad_order = tmp_path / "bad_order.in"
-    _write_input(bad_order, "spin_wall_high 4.0 2.0\nspin_wall_low 4.0 1.0")
-    with pytest.raises(ValueError, match="strictly less than"):
-        parse_nep_in(bad_order)
-
-    # Zero threshold with positive stiffness
-    bad_zero = tmp_path / "bad_zero.in"
-    _write_input(bad_zero, "spin_wall_high 0.0 2.0")
-    with pytest.raises(ValueError, match="positive threshold"):
-        parse_nep_in(bad_zero)
+        parse_nep_in(p)
 
 
-@pytest.mark.parametrize("key", ["spin_wall_high", "spin_wall_low"])
-def test_disabled_shorthand_wall_roundtrips_as_no_wall(tmp_path, key):
+@pytest.mark.parametrize("wall", ["", "spin_wall 3.5 0 5.5 0", "spin_wall auto 0.5 0 0 0"])
+def test_disabled_wall_roundtrips_as_no_wall(tmp_path, wall):
     input_file = tmp_path / "nep.in"
-    _write_input(input_file, f"{key} 5.5 0")
-    config = parse_nep_in(input_file)
-    assert config[f"{key}_s"] == [0.0, 0.0, 0.0]
-    model = NEPModel(config).double()
+    _write_input(input_file, wall)
+    model = NEPModel(parse_nep_in(input_file)).double()
     model_file = tmp_path / "nep.txt"
     model.save_nep_txt(model_file, 32, 32)
-    assert key not in model_file.read_text()
+    assert "spin_wall" not in model_file.read_text()
     model.load_weights_from_nep_txt(model_file)
 
 
@@ -187,7 +179,7 @@ def test_spin_wall_model_cached_autograd_calculator_parity_and_roundtrip(tmp_pat
     base_in = tmp_path / "base.in"
     wall_in = tmp_path / "wall.in"
     _write_input(base_in)
-    _write_input(wall_in, "spin_wall_high 5.0 2.5\nspin_wall_low 2.0 1.2")
+    _write_input(wall_in, "spin_wall 2.0 1.2 5.0 2.5")
 
     base_cfg = parse_nep_in(base_in)
     wall_cfg = parse_nep_in(wall_in)
@@ -263,19 +255,28 @@ def test_spin_wall_model_cached_autograd_calculator_parity_and_roundtrip(tmp_pat
     base_model.save_nep_txt(base_txt, max_NN_radial=32, max_NN_angular=32)
     wall_model.save_nep_txt(wall_txt, max_NN_radial=32, max_NN_angular=32)
 
-    assert "spin_wall_high" not in base_txt.read_text()
-    assert "spin_wall_low" not in base_txt.read_text()
-    assert "spin_wall_high 0 0 5 2.5 0 0\n" in wall_txt.read_text()
-    assert "spin_wall_low 0 0 2 1.2 0 0\n" in wall_txt.read_text()
+    assert "spin_wall" not in base_txt.read_text()
+    wall_lines = [line for line in wall_txt.read_text().splitlines() if line.startswith("spin_wall")]
+    assert wall_lines == ["spin_wall 0 0 0 0 2 1.2 5 2.5 0 0 0 0"]
+
+    bad_txt = tmp_path / "bad.txt"
+    for bad_line, error in (
+        ("spin_wall 2 1.2 5 2.5", "four numeric values per element"),
+        ("spin_wall auto 0 0 0 2 1.2 5 2.5 0 0 0 0", "only allowed in training"),
+        ("spin_wall_high 0 0 5 2.5 0 0", "model metadata"),
+    ):
+        bad_txt.write_text(wall_txt.read_text().replace(wall_lines[0], bad_line))
+        with pytest.raises(ValueError, match=error):
+            read_nep_model(bad_txt)
 
     restored = NEPModel(wall_cfg).double()
     restored.load_weights_from_nep_txt(wall_txt)
     assert restored.architecture_signature() == wall_model.architecture_signature()
     assert restored.architecture_signature() != base_model.architecture_signature()
 
-    with pytest.raises(ValueError, match="spin_wall_high"):
+    with pytest.raises(ValueError, match="spin_wall"):
         base_model.load_weights_from_nep_txt(wall_txt)
-    with pytest.raises(ValueError, match="spin_wall_high"):
+    with pytest.raises(ValueError, match="spin_wall"):
         wall_model.load_weights_from_nep_txt(base_txt)
 
     args = frame["species"], frame["positions"], frame["cell"]
@@ -283,10 +284,14 @@ def test_spin_wall_model_cached_autograd_calculator_parity_and_roundtrip(tmp_pat
     bare_res = bare.compute(*args, spins=frame["spins"])
     torch.testing.assert_close(bare_res["energy"], res_base["Ei"])
     torch.testing.assert_close(bare_res["mforces"], res_base["mforces"])
-    overlay = NEPCalculator(base_txt, dtype=DTYPE, spin_wall_high=(5.0, 2.5), spin_wall_low=(2.0, 1.2))
+    overlay = NEPCalculator(base_txt, dtype=DTYPE, spin_wall=(2.0, 1.2, 5.0, 2.5))
     calc = NEPCalculator(wall_txt, dtype=DTYPE)
-    with pytest.raises(ValueError, match="spin_wall_high auto requires training data"):
-        NEPCalculator(wall_txt, spin_wall_high=("auto", 0.5, 2.0))
+    disabled = NEPCalculator(wall_txt, spin_wall=(0, 0, 0, 0)).compute(*args, spins=frame["spins"])
+    for name in ("energy", "mforces", "forces", "virial"):
+        torch.testing.assert_close(disabled[name], bare_res[name])
+    for stiffness in (0, 2):
+        with pytest.raises(ValueError, match="spin_wall auto is only allowed in training input"):
+            NEPCalculator(wall_txt, spin_wall=(0, 0, "auto", 0.5, stiffness))
     calc_res = calc.compute(*args, spins=frame["spins"], return_components=True)
     calc_batch = calc.compute_batch(batch)
     torch.testing.assert_close(calc_res["energy"], res_cached["Ei"], rtol=1e-11, atol=1e-11)
@@ -308,53 +313,59 @@ def test_spin_wall_model_cached_autograd_calculator_parity_and_roundtrip(tmp_pat
     assert slimmed.spin_wall_low_k == [1.2, 0.0]
 
 
-def test_spin_wall_auto_resolution(tmp_path):
-    from torchnep.spin_schema import resolve_auto_spin_walls, slim_type_config
-
+@pytest.mark.parametrize("mixed", [False, True])
+def test_spin_wall_auto_resolution(tmp_path, mixed):
     p = tmp_path / "auto.in"
-    _write_input(
-        p,
-        "spin_wall_high auto 0.5 2.0\nspin_wall_low auto 0.6 1.5",
-        types="3 Bi Fe Ni",
-        spin_type="Fe Ni",
-    )
+    wall = ("0 0 0 0  auto 0.6 1.5  5.3 2  0 0  auto 0.5 2  auto 1 1  auto 1 1"
+            if mixed else "auto 0.6 1.5 auto 0.5 2")
+    _write_input(p, f"spin_wall {wall}", types="4 Bi Fe Ni Co", spin_type="Fe Ni Co")
     cfg = parse_nep_in(p)
-    assert cfg["spin_wall_high_auto"] == (0.5, 2.0)
-    assert cfg["spin_wall_low_auto"] == (0.6, 1.5)
-    with pytest.raises(ValueError, match="spin_wall_high auto requires training data"):
+    with pytest.raises(ValueError, match="spin_wall auto is only allowed in training input"):
         NEPModel(cfg)
 
-    # slim_type_config preserves auto specs prior to frame resolution
-    slim_cfg = slim_type_config(cfg, ["Fe", "Ni"])
-    assert slim_cfg["spin_wall_high_auto"] == (0.5, 2.0)
-    assert slim_cfg["spin_wall_low_auto"] == (0.6, 1.5)
-
     frames = [
-        {
-            "species": ["Bi", "Fe", "Ni"],
-            "spins": np.array([[0.0, 0.0, 0.0], [3.0, 0.0, 0.0], [0.0, 0.4, 0.0]]),
-        },
-        {
-            "species": ["Bi", "Fe", "Ni"],
-            "spins": np.array([[0.0, 0.0, 0.0], [0.0, 4.8, 0.0], [0.0, 0.0, 0.9]]),
-        },
+        {"species": ["Bi", "Fe", "Ni"], "spins": [[9, 0, 0], [3, 0, 0], [0, 0.4, 0]]},
+        {"species": ["Bi", "Fe", "Ni"], "spins": [[9, 0, 0], [0, 4.8, 0], [0, 0, 0.9]]},
     ]
-    resolved = resolve_auto_spin_walls(cfg, frames)
-    assert resolved["spin_wall_high_auto"] is None
-    assert resolved["spin_wall_low_auto"] is None
-    # Fe: max=4.8 -> 5.3, min=3.0 -> 2.4; Ni: max=0.9 -> 1.4, min=0.4 - 0.6 <= 0 -> low disabled
-    assert resolved["spin_wall_high_s"] == pytest.approx([0.0, 5.3, 1.4])
-    assert resolved["spin_wall_high_k"] == [0.0, 2.0, 2.0]
-    assert resolved["spin_wall_low_s"] == pytest.approx([0.0, 2.4, 0.0])
-    assert resolved["spin_wall_low_k"] == [0.0, 1.5, 0.0]
+    resolved = resolve_spin_walls(cfg, frames)
+    assert resolved["spin_wall"] == pytest.approx([0, 0, 0, 0, 2.4, 1.5, 5.3, 2,
+                                                  0, 0, 1.4, 2, 0, 0, 0, 0])
+    slim_cfg = slim_type_config(cfg, ["Fe", "Ni"])
+    assert resolve_spin_walls(slim_cfg, frames)["spin_wall"] == resolved["spin_wall"][4:12]
 
-    # Exported nep.txt writes concrete resolved numbers (never 'auto')
     model = NEPModel(resolved).double()
     out_txt = tmp_path / "auto.txt"
     model.save_nep_txt(out_txt, max_NN_radial=32, max_NN_angular=32)
     reread, _, _ = read_nep_model(out_txt)
-    for key in ("spin_wall_high", "spin_wall_low"):
-        assert reread[f"{key}_auto"] is None
-        assert reread[f"{key}_s"] == resolved[f"{key}_s"]
-        assert reread[f"{key}_k"] == resolved[f"{key}_k"]
+    assert reread["spin_wall"] == resolved["spin_wall"]
     model.load_weights_from_nep_txt(out_txt)
+
+
+def test_auto_wall_checks_order_after_resolution(tmp_path):
+    p = tmp_path / "nep.in"
+    _write_input(p, "spin_wall auto 0 1  2 1")
+    with pytest.raises(ValueError, match="lower threshold must be below"):
+        resolve_spin_walls(parse_nep_in(p), [{"species": ["Fe"], "spins": [[3, 0, 0]]}])
+
+
+@pytest.mark.parametrize(("wall", "conflict"), [
+    ("", False),
+    ("spin_wall auto 100 99  5 2.5", False),
+    ("spin_wall 2 1.2  5 2.5", False),
+    ("spin_wall 0 0 0 0", True),
+    ("spin_wall auto 0 0  5 2.5", True),
+    ("spin_wall auto 0 1  5.1 2.5", True),
+])
+def test_restart_spin_wall_uses_saved_values(tmp_path, wall, conflict):
+    p = tmp_path / "nep.in"
+    _write_input(p, wall)
+    cfg = parse_nep_in(p)
+    saved = [0, 0, 0, 0, 2, 1.2, 5, 2.5, 0, 0, 0, 0]
+    if conflict:
+        with pytest.raises(ValueError, match="conflicts with the spin checkpoint"):
+            resolve_spin_walls(cfg, saved=saved)
+    else:
+        assert resolve_spin_walls(cfg, saved=saved)["spin_wall"] == saved
+    if "auto 100" in wall:
+        saved[4:6] = [0, 0]
+        assert resolve_spin_walls(cfg, saved=saved)["spin_wall"] == saved

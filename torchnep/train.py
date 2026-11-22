@@ -50,7 +50,7 @@ from .data import (read_xyz, parse_nep_in, valid_split_indices,
 from . import ops
 from . import __version__
 from .predict import predict_from_store
-from .spin_schema import resolve_gpumd_qscaler, resolve_auto_spin_walls, slim_type_config
+from .spin_schema import resolve_gpumd_qscaler, resolve_spin_walls, slim_type_config
 from .response_training import (
     GENERATOR_CURVE_HUBER_DELTA,
     GENERATOR_CURVE_MEAN_WEIGHT,
@@ -201,15 +201,9 @@ def format_config_summary(config: dict) -> List[str]:
         spin_cutoff_text = " ".join(str(value) for value in spin_cutoffs)
         lines.append(f"  {tag('spin_cutoff'):10}  spin_cutoff "
                      f"{spin_cutoff_text}")
-        for wall_key in ("spin_wall_high", "spin_wall_low"):
-            wall_auto = config.get(f"{wall_key}_auto")
-            wall_k = config.get(f"{wall_key}_k", [])
-            if wall_auto is not None:
-                lines.append(f"  {tag(wall_key):10}  {wall_key} auto {wall_auto[0]:g} {wall_auto[1]:g}")
-            elif any(k > 0.0 for k in wall_k):
-                wall_s = config[f"{wall_key}_s"]
-                pairs = " ".join(f"{s:g} {k:g}" for s, k in zip(wall_s, wall_k))
-                lines.append(f"  {tag(wall_key):10}  {wall_key} {pairs}")
+        if "spin_wall" in config:
+            values = " ".join(map(str, config["spin_wall"]))
+            lines.append(f"  {tag('spin_wall'):10}  spin_wall {values}")
 
     lines.append("")
     lines.append("Training schedule (Stage 1)")
@@ -270,16 +264,17 @@ def format_config_summary(config: dict) -> List[str]:
     return lines
 
 
-def resolve_training_spin_walls(config, frames, log, *, reduce_device=None):
-    resolved = resolve_auto_spin_walls(config, frames, reduce_device=reduce_device)
-    for key in ("spin_wall_high", "spin_wall_low"):
-        if config.get(f"{key}_auto") is not None:
-            pairs = " ".join(
-                f"{name}:{s:.8g}(k={k:g})"
-                for name, s, k in zip(resolved["type_names"],
-                                      resolved[f"{key}_s"], resolved[f"{key}_k"])
-            )
-            log(f"  resolved {key}: {pairs}")
+def resolve_training_spin_walls(config, frames, log, *, reduce_device=None, signature=None):
+    saved = None
+    if signature is not None and config["spin_mode"]:
+        if (signature.get("type_names") != config["type_names"]
+                or not isinstance(signature.get("spin"), dict)):
+            raise ValueError("checkpoint architecture does not match the current config")
+        saved = signature["spin"].get("spin_wall", [0.0] * (4 * config["num_types"]))
+    resolved = resolve_spin_walls(config, frames, reduce_device=reduce_device, saved=saved)
+    if resolved is not config:
+        values = " ".join(f"{v:.17g}" for v in resolved["spin_wall"])
+        log(f"  resolved spin_wall: {values}")
     return resolved
 
 
@@ -1494,6 +1489,15 @@ def _save_checkpoint(path, model, optimizer, scheduler, epoch, best_loss, *,
     torch.save(state, path)
 
 
+def _read_resume_metadata(path):
+    payload = torch.load(path, map_location="cpu", weights_only=False)
+    if payload.get("run_seed") is None:
+        raise ValueError("checkpoint is missing run_seed")
+    if not isinstance(payload.get("model_signature"), dict):
+        raise ValueError("checkpoint is missing model_signature")
+    return payload["run_seed"], payload["model_signature"]
+
+
 def _load_checkpoint(path, model, optimizer, swa_model, device):
     """Load a checkpoint so the run continues exactly where it stopped.
 
@@ -2161,12 +2165,9 @@ def train_nep(
         resume_ckpt = resume_from
     elif restart and os.path.exists(ckpt_path) and finetune_from is None:
         resume_ckpt = ckpt_path
+    resume_signature = None
     if resume_ckpt is not None:
-        _saved_seed = torch.load(resume_ckpt, map_location="cpu",
-                                 weights_only=False).get("run_seed")
-        if _saved_seed is None:
-            raise ValueError("checkpoint is missing run_seed")
-        run_seed = _saved_seed
+        run_seed, resume_signature = _read_resume_metadata(resume_ckpt)
     if run_seed is None:
         import random
         run_seed = random.randrange(1, 2**31 - 1)
@@ -2278,7 +2279,8 @@ def train_nep(
     # torch.compile dislikes the wider spread of input shapes that sorting
     # produces).
     n_structs = len(frames)
-    orig_config = config = resolve_training_spin_walls(config, frames, _log)
+    if resume_ckpt is None:
+        orig_config = config = resolve_training_spin_walls(config, frames, _log)
 
     # slim_types: detect which element types actually appear in the data and
     # narrow config before building neighbor lists / data store / model.
@@ -2298,6 +2300,9 @@ def train_nep(
                  f"(removing: {removed})")
         else:
             _log("  slim_types: all types present in data, nothing to remove")
+
+    if resume_ckpt is not None:
+        config = resolve_training_spin_walls(config, frames, _log, signature=resume_signature)
 
     t0 = time.time()
     np_dtype = np.float64 if precision == "float64" else np.float32

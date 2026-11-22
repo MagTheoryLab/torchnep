@@ -185,7 +185,9 @@ def test_spin_zbl_component_split_sums_to_total(tmp_path):
     assert abs(comp["zbl"]["energy"]) > 1e-6
 
     mforces = atoms.calc.get_magnetic_forces(atoms)
-    atoms.calc = NEP(path, spin_wall_high=(1.75, 2.0))
+    with pytest.raises(TypeError, match="single spin_wall"):
+        NEP(path, spin_wall_high=(1.75, 2.0))
+    atoms.calc = NEP(path, spin_wall=(0, 0, 1.75, 2.0))
     walled = atoms.calc.get_components(atoms)
     assert walled["total"]["energy"] - comp["total"]["energy"] == pytest.approx(2.0 / 3 * .25**3)
     expected = np.zeros((3, 3))
