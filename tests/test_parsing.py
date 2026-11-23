@@ -66,3 +66,40 @@ def test_c516_named_block_fixture_loads():
     # Sanity on derived dim:
     # radial (n_max_r+1=9) + 3-body (9*4=36) + q_222 (9) + q_1111 (9) = 63
     assert calc.dim == 63
+
+
+@pytest.mark.parametrize("streamed", [False, True])
+def test_spin_xyz_full_virial_and_stress_rejection(tmp_path, streamed):
+    import numpy as np
+
+    from torchnep.data import index_xyz, read_xyz, read_xyz_at
+
+    path = tmp_path / "frames.xyz"
+
+    def frame(labels):
+        return ('1\nLattice="2 0 0 0 2 0 0 0 2" '
+                f'Properties=species:S:1:pos:R:3:spin:R:3 {labels}\n'
+                'Fe 0 0 0 1 0 0\n')
+
+    def read(spin_mode):
+        if streamed:
+            offsets, _ = index_xyz(path)
+            return read_xyz_at(path, offsets, spin_mode=spin_mode)
+        return read_xyz(path, spin_mode=spin_mode)
+
+    virial = 'virial="1 2 3 2.0000000001 5 6 3 6 9"'
+    path.write_text(frame(virial) + frame("") + frame('virial="0 0 0 0 0 0 0 0 0"'))
+    labeled, missing, zero = read(1)
+    np.testing.assert_array_equal(labeled["virial"], [1, 2, 3, 2.0000000001, 5, 6, 3, 6, 9])
+    assert "virial" not in missing
+    np.testing.assert_array_equal(zero["virial"], np.zeros(9))
+
+    stress = 'Stress="1 0 0 0 1 0 0 0 1"'
+    for labels in (stress, f"{virial} {stress}", "STRESS = malformed"):
+        path.write_text(frame(labels))
+        with pytest.raises(ValueError, match="NEP-Spin does not accept stress"):
+            read(1)
+    path.write_text(frame(stress) + frame(f"{virial} {stress}"))
+    converted, explicit = read(0)
+    np.testing.assert_allclose(converted["virial"], (-8 * np.eye(3)).ravel())
+    np.testing.assert_array_equal(explicit["virial"], labeled["virial"])

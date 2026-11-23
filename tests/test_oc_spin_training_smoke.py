@@ -151,15 +151,17 @@ def _assert_outputs(output):
     values = np.loadtxt(output / "mforce_train.out")
     assert values.shape == (9, 6)
     assert np.isfinite(values).all()
-    # The single-frame validation set is padded to two DDP ranks. Padding
-    # must not overwrite the real frame's reference columns with NaN.
+    # Three validation frames require padding on two DDP ranks. Verify that
+    # the real reference rows survive gathering.
     energy_test = np.loadtxt(output / "energy_test.out").reshape(-1, 2)
     force_test = np.loadtxt(output / "force_test.out").reshape(-1, 6)
-    virial_test = np.loadtxt(output / "virial_test.out").reshape(-1, 12)
+    virial_test = np.loadtxt(output / "virial_test.out").reshape(-1, 18)
     mforce_test = np.loadtxt(output / "mforce_test.out").reshape(-1, 6)
     assert np.isfinite(energy_test[:, 1]).all()
     assert np.isfinite(force_test[:, 3:]).all()
-    assert np.isfinite(virial_test[:, 6:]).all()
+    assert virial_test.shape == (3, 18)
+    np.testing.assert_allclose(virial_test[:, 9:],
+                               np.tile(np.diag([0.05] * 3).ravel() / 3, (3, 1)))
     assert np.isfinite(mforce_test[:, 3:]).all()
     header = (output / "loss.out").read_text().splitlines()[0]
     assert "generator_curve" in header

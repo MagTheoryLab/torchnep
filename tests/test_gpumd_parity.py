@@ -414,7 +414,7 @@ def test_unlabelled_prediction_still_writes_model_forces(tmp_path):
 _SHARDED_PREDICT_RUNNER = """
 import sys
 from torchnep import predict_dataset_sharded
-predict_dataset_sharded(sys.argv[1], sys.argv[2], output_dir=sys.argv[3], dtype="float64", verbose=False)
+predict_dataset_sharded(sys.argv[1], sys.argv[2], output_dir=sys.argv[3], dtype="float64")
 """
 
 
@@ -437,9 +437,28 @@ def test_predict_dataset_sharded_matches_single(tmp_path):
     runner = tmp_path / "runner.py"; runner.write_text(_SHARDED_PREDICT_RUNNER)
     env = dict(os.environ, CUDA_VISIBLE_DEVICES="",
                PYTHONPATH=str(DATA_DIR.parent.parent) + os.pathsep + os.environ.get("PYTHONPATH", ""))
-    r = subprocess.run([torchrun, "--standalone", "--nproc_per_node=2", str(runner), model, str(xyz),
-                        str(tmp_path / "sharded")], capture_output=True, text=True, env=env, timeout=600)
+    output_dir = tmp_path / "sharded"
+    command = [torchrun, "--standalone", "--nproc_per_node=2", str(runner), model,
+               str(xyz), str(output_dir)]
+    r = subprocess.run(command, capture_output=True, text=True, env=env, timeout=120)
     assert r.returncode == 0, r.stderr[-2000:]
+    virial_log, = [line for line in r.stdout.splitlines()
+                   if line.lstrip().startswith("Virial (eV/atom)")]
+    assert virial_log.endswith("(2 frames)")
+    assert not list(output_dir.glob(".predict-*"))
     for name in ("energy_train.out", "force_train.out", "virial_train.out", "stress_train.out"):
         a = np.loadtxt(tmp_path / "single" / name); b = np.loadtxt(tmp_path / "sharded" / name)
         assert a.shape == b.shape and np.allclose(a, b, rtol=1e-6, atol=1e-6), name
+
+    # The last frame belongs to rank 1. Its parse error must release rank 0
+    # from the collectives and leave the previous merged outputs intact.
+    previous = {path.name: path.read_bytes() for path in output_dir.glob("*.out")}
+    lines = xyz.read_text().splitlines()
+    last_header = max(i for i, line in enumerate(lines) if 'virial="' in line)
+    lines[last_header] = lines[last_header].replace('virial="', 'virial="0 ', 1)
+    xyz.write_text("\n".join(lines) + "\n")
+    failed = subprocess.run(command, capture_output=True, text=True, env=env, timeout=30)
+    assert failed.returncode != 0
+    assert "virial must have exactly 9 components" in failed.stderr
+    assert {path.name: path.read_bytes() for path in output_dir.glob("*.out")} == previous
+    assert not list(output_dir.glob(".predict-*"))

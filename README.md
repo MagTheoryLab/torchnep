@@ -65,11 +65,18 @@ enforced, and violations raise on load.
 - `energy=<value>`— optional, eV. System energy.
 - `virial="vxx vxy vxz vyx vyy vyz vzx vzy vzz"` — optional, eV. Must
   have exactly 9 components. Positive values denote compressed states,
-  negative denote stretched states (GPUMD convention).
+  negative denote stretched states (GPUMD convention). NEP-Spin supervises all
+  nine entries, including symmetric and zero tensors. Missing labels are excluded.
+  With Cartesian spins held fixed and positions and cell transformed by
+  the deformation gradient $F$, the convention is $W_{ij}=-\partial E/\partial F_{ji}$ at $F=I$.
+  The loss averages squared per-atom residuals over components and labeled frames,
+  using the existing `lambda_v` or `stage2_lambda_v`. The virial loss uses
+  equal component weights and equal weights across labeled frames.
 - `stress="sxx sxy sxz syx syy syz szx szy szz"` — optional, eV/Å³.
   Must have exactly 9 components. Positive = stretched, negative =
   compressed — opposite sign to virial. If both `virial` and `stress` are
-  present, `virial` wins.
+  present, `virial` wins for ordinary NEP. NEP-Spin rejects `stress` even
+  when `virial` is also supplied.
 - `response_group`, `response_probe`, `response_coordinate`, and
   `response_branch` — optional controlled-response metadata. Validation
   splitting keeps every `response_group` intact. For
@@ -293,8 +300,8 @@ function (`train_nep` / `train_nep_sharded`):
 | `loss.out`         | Per-epoch: epoch, loss, RMSE_E/F/V/stress and, for spin models, RMSE_MF/Tau; a validation set appends the matching test columns and makes validation loss the monitored loss |
 | `energy_train.out` | Per-frame predicted vs reference E/atom (eV/atom) |
 | `force_train.out` | Per-atom predicted vs reference Fx Fy Fz (eV/Å) |
-| `virial_train.out` | Per-frame predicted vs reference virial xx yy zz xy yz zx (eV/atom) |
-| `stress_train.out` | Per-frame predicted vs reference stress (GPa) |
+| `virial_train.out` | Per-frame predicted vs reference virial (eV/atom). NEP-Spin writes nine row-major components per block. Ordinary NEP uses xx yy zz xy yz zx. |
+| `stress_train.out` | Per-frame predicted vs reference stress (GPa), in xx yy zz xy yz zx order. For Spin, this is +sym(virial total) / volume, converted to GPa. |
 | `mforce_train.out` | Spin models: per-atom predicted vs reference magnetic force |
 | `tau_train.out` | Spin models: per-atom predicted vs reference spin torque |
 | `*_test.out` | Matching E/F/V/stress and, for spin models, MF/Tau files for the validation set; only written with `valid_file`/`valid_ratio` |

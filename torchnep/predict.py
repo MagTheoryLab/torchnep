@@ -25,7 +25,11 @@ Host memory is bounded by the chunk, device memory by the batch: any dataset
 finishes on any machine, only the wall time differs.
 """
 
+from contextlib import ExitStack, contextmanager
 import os
+from pathlib import Path
+import shutil
+import tempfile
 import time
 import torch
 import numpy as np
@@ -51,28 +55,30 @@ def _stress_from_virial(virial_pa, nat_col, vol_col, keep_missing):
     ``stress = +virial_total / V`` (so stress shares virial's sign, unlike a
     physical Cauchy stress).
 
-    ``virial_pa``   : (n, 6) per-atom virial.
+    ``virial_pa``   : (n, 6) ordinary or (n, 9) Spin per-atom virial.
     ``nat_col``     : (n, 1) atom counts.
     ``vol_col``     : (n, 1) cell volumes (<=0 treated as 1 to avoid div-by-0).
     ``keep_missing``: if True, rows holding the -1e6 missing-virial sentinel are
                       passed through unscaled (GPUMD's reference-column rule).
     """
     from .constants import EV_PER_A3_TO_GPa
+    spin = virial_pa.shape[-1] == 9
+    if spin:
+        if keep_missing:
+            missing = np.all(virial_pa == _MISSING_VIRIAL, axis=1, keepdims=True)
+        virial_pa = virial9_to_6_numpy(virial_pa, spin_mode=1)
     vol_safe = np.where(vol_col > 0, vol_col, 1.0)
     stress = virial_pa * (nat_col / vol_safe * EV_PER_A3_TO_GPa)
     if keep_missing:
-        stress = np.where(virial_pa > _MISSING_VIRIAL_CUTOFF, stress, virial_pa)
+        if spin:
+            stress = np.where(missing, _MISSING_VIRIAL, stress)
+        else:
+            stress = np.where(virial_pa > _MISSING_VIRIAL_CUTOFF, stress, virial_pa)
     return stress
 
 
-def _virial9_to_6(v9, spin_mode=0):
-    r"""Re-order length-9 row-major virial (xx,xy,xz,yx,yy,yz,zx,zy,zz) into
-    the GPUMD 6-vector (xx,yy,zz,xy,yz,zx).
-
-    Spin2 and nonmagnetic models retain GPUMD's single-triangular convention.
-    Spin3 exposes the symmetric strain derivative used by DFT labels while
-    retaining the full raw9 tensor inside the model."""
-    return virial9_to_6_numpy(v9, spin_mode)
+def _virial_for_output(v9, spin_mode):
+    return v9 if spin_mode == 1 else virial9_to_6_numpy(v9, spin_mode)
 
 
 class _Progress:
@@ -172,10 +178,10 @@ def _chunk_arrays(structures, np_dtype, spin_mode=0):
         if f is not None:
             forces_ref[nat_cum[i]:nat_cum[i + 1]] = np.asarray(f).reshape(-1, 3)
     c["forces_ref"] = forces_ref
-    # Per-atom reference virial, GPUMD 6-vector (xx yy zz xy yz zx). The
-    # projection matches _virial9_to_6 so both columns share one definition;
-    # frames without a virial carry the -1e6 sentinel.
-    virial_ref = np.full((n_struct, 6), _MISSING_VIRIAL, dtype=np.float64)
+    # Frames without a virial carry the -1e6 sentinel.
+    virial_ref = np.full((n_struct, 9 if spin_mode == 1 else 6),
+                         _MISSING_VIRIAL, dtype=np.float64)
+    c["virial_mask"] = np.array(["virial" in s for s in structures], dtype=bool)
     for i, s in enumerate(structures):
         v = s.get("virial")
         if v is None:
@@ -184,9 +190,9 @@ def _chunk_arrays(structures, np_dtype, spin_mode=0):
         inv_n = 1.0 / float(s["natoms"])
         if v.size == 9:
             virial_ref[i] = (
-                _virial9_to_6(v[None, :], spin_mode)[0] * inv_n
+                _virial_for_output(v[None, :], spin_mode)[0] * inv_n
             )
-        elif v.size >= 6:
+        elif spin_mode != 1 and v.size >= 6:
             virial_ref[i] = v[:6] * inv_n
     c["virial_ref"] = virial_ref
     if structures and "spins" in structures[0]:
@@ -280,7 +286,7 @@ def _predict_chunk(calc, chunk, batch_size, device, dt, backend,
 
     e_pred = np.empty(n_struct, dtype=np.float64)
     f_pred = np.empty((N_atoms, 3), dtype=np.float64)
-    v_pred = np.empty((n_struct, 6), dtype=np.float64)
+    v_pred = np.empty((n_struct, 9 if calc.spin_mode == 1 else 6), dtype=np.float64)
     m_pred = (np.empty((N_atoms, 3), dtype=np.float64)
               if has_spin else None)
     tau_pred = (np.empty((N_atoms, 3), dtype=np.float64)
@@ -355,7 +361,7 @@ def _predict_chunk(calc, chunk, batch_size, device, dt, backend,
                     0, struct_idx.unsqueeze(-1).expand(-1, 9), result["virial"])
                 nat_slice = natoms_arr[start:end].astype(np.float64)
                 e_pred[start:end] = result["Etot"].cpu().numpy() / nat_slice
-                v_pred[start:end] = _virial9_to_6(
+                v_pred[start:end] = _virial_for_output(
                     v_per_frame.cpu().numpy(), calc.spin_mode
                 ) / nat_slice[:, None]
                 f_pred[a_lo:a_hi] = result["forces"].cpu().numpy()
@@ -388,6 +394,50 @@ def _predict_chunk(calc, chunk, batch_size, device, dt, backend,
     return e_pred, f_pred, v_pred, m_pred, tau_pred, d_pred, batch_size
 
 
+@contextmanager
+def _prediction_output(output_dir):
+    """Publish completed files on the same filesystem, restoring old files on error."""
+    output_dir = Path(output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    staging = Path(tempfile.mkdtemp(prefix=".predict-", dir=output_dir))
+    preserve = False
+    lock = None
+    try:
+        yield staging
+        # A concurrent publisher must not replace files during rollback.
+        publish_lock = output_dir / ".predict-publish"
+        publish_lock.mkdir()
+        lock = publish_lock
+        files = sorted(staging.iterdir())
+        backup = staging / ".previous"
+        backup.mkdir()
+        saved, published = [], []
+        try:
+            for src in files:
+                dst = output_dir / src.name
+                if dst.is_dir():
+                    raise IsADirectoryError(dst)
+                if os.path.lexists(dst):
+                    os.replace(dst, backup / src.name)
+                    saved.append(dst)
+                os.replace(src, dst)
+                published.append(dst)
+        except BaseException:
+            # Leave the backups on disk if the filesystem also blocks rollback.
+            preserve = True
+            for dst in saved:
+                os.replace(backup / dst.name, dst)
+            for dst in set(published) - set(saved):
+                dst.unlink()
+            preserve = False
+            raise
+    finally:
+        if not preserve:
+            if lock is not None:
+                lock.rmdir()
+            shutil.rmtree(staging, ignore_errors=True)
+
+
 def _predict_frames(calc, xyz_file, offsets, natoms, output_dir, dt, np_dtype,
                     device, backend, batch_size, chunk_atoms, energy_key,
                     output_descriptor, progress, log):
@@ -405,17 +455,11 @@ def _predict_frames(calc, xyz_file, offsets, natoms, output_dir, dt, np_dtype,
                  "spin_mode": calc.spin_mode,
                  "spin_cutoff": calc.spin_cutoff,
                  "spin_cutoff_by_type": calc.spin_cutoff_by_type}
-    os.makedirs(output_dir, exist_ok=True)
-    fh = {name: open(os.path.join(output_dir, name), "w")
-          for name in ("energy_train.out", "force_train.out",
-                       "virial_train.out", "stress_train.out")}
+    names = ["energy_train.out", "force_train.out", "virial_train.out", "stress_train.out"]
     if output_descriptor:
-        fh["descriptor.out"] = open(os.path.join(output_dir, "descriptor.out"), "w")
+        names.append("descriptor.out")
     if calc.spin_mode:
-        fh["mforce_train.out"] = open(
-            os.path.join(output_dir, "mforce_train.out"), "w")
-        fh["tau_train.out"] = open(
-            os.path.join(output_dir, "tau_train.out"), "w")
+        names.extend(["mforce_train.out", "tau_train.out"])
     acc = {"e": [0.0, 0.0, 0], "f": [0.0, 0.0, 0], "v": [0.0, 0.0, 0]}
     if calc.spin_mode:
         acc.update({"m": [0.0, 0.0, 0], "t": [0.0, 0.0, 0]})
@@ -427,74 +471,76 @@ def _predict_frames(calc, xyz_file, offsets, natoms, output_dir, dt, np_dtype,
             acc[key][2] += int(d.size)
 
     tm = {"read": 0.0, "neighbors": 0.0, "compute": 0.0, "write": 0.0}
-    # one neighbor-list worker pool for all chunks (fork; workers never touch CUDA)
-    pool = make_preproc_pool() if n_struct >= 64 else None
-    for lo, hi in bounds:
-        t0 = time.time()
-        frames = read_xyz_at(xyz_file, offsets[lo:hi], energy_key=energy_key)
-        tm["read"] += time.time() - t0
-        t0 = time.time()
-        structures = preprocess_structures(frames, pp_config, np_dtype, pool=pool)
-        del frames
-        chunk = _chunk_arrays(structures, np_dtype, calc.spin_mode)
-        del structures
-        tm["neighbors"] += time.time() - t0
-        if batch_size is None:
-            batch_size = _auto_batch_size(calc, dt, chunk, n_struct, progress.write) \
-                if torch.device(device).type == "cuda" else 1000
-        t0 = time.time()
-        (e_pred, f_pred, v_pred, m_pred, tau_pred,
-         d_pred, batch_size) = _predict_chunk(
-            calc, chunk, batch_size, device, dt, backend, output_descriptor, log, progress)
-        if torch.device(device).type == "cuda":
-            torch.cuda.synchronize()
-        tm["compute"] += time.time() - t0
-        if "first_chunk" not in tm:
-            tm["first_chunk"] = time.time() - t0     # includes kernel warm-up of this process
-        t0 = time.time()
-        nat = chunk["natoms"].astype(np.float64)
-        e_ref_pa = chunk["energy_ref"] / nat
-        np.savetxt(fh["energy_train.out"], np.column_stack([e_pred, e_ref_pa]), fmt="%.16g")
-        np.savetxt(fh["force_train.out"], np.column_stack([f_pred, chunk["forces_ref"]]), fmt="%.16g")
-        np.savetxt(fh["virial_train.out"], np.column_stack([v_pred, chunk["virial_ref"]]), fmt="%.16g")
-        # Stress (GPa) = +virial_total / V * EV_PER_A3_TO_GPa, matching GPUMD's
-        # convention so stress and virial carry the same sign (see
-        # _stress_from_virial). Missing references keep the -1e6 sentinel unscaled.
-        nat_col, vol_col = nat[:, None], chunk["volumes"][:, None]
-        np.savetxt(fh["stress_train.out"], np.column_stack([
-            _stress_from_virial(v_pred, nat_col, vol_col, keep_missing=False),
-            _stress_from_virial(chunk["virial_ref"], nat_col, vol_col, keep_missing=True)]),
-            fmt="%.16g")
-        if d_pred is not None:
-            np.savetxt(fh["descriptor.out"], d_pred, fmt="%.16g")
-        if calc.spin_mode:
-            np.savetxt(fh["mforce_train.out"],
-                       np.column_stack([m_pred, chunk["mforces_ref"]]),
-                       fmt="%.16g")
-            np.savetxt(fh["tau_train.out"],
-                       np.column_stack([tau_pred, chunk["tau_ref"]]),
-                       fmt="%.16g")
-        _accum("e", e_pred - e_ref_pa)
-        _accum("f", (f_pred - chunk["forces_ref"]).ravel())
-        vmask = chunk["virial_ref"][:, 0] > _MISSING_VIRIAL / 2
-        _accum("v", (v_pred[vmask] - chunk["virial_ref"][vmask]).ravel())
-        if calc.spin_mode:
-            _accum("m", (m_pred - chunk["mforces_ref"]).ravel())
-            _accum("t", (tau_pred - chunk["tau_ref"]).ravel())
-        tm["write"] += time.time() - t0
-        del chunk, e_pred, f_pred, v_pred, m_pred, tau_pred, d_pred
-    for h in fh.values():
-        h.close()
-    if pool is not None:
-        pool.close(); pool.join()
+    with ExitStack() as stack:
+        fh = {name: stack.enter_context(open(os.path.join(output_dir, name), "w"))
+              for name in names}
+        # one neighbor-list worker pool for all chunks (fork; workers never touch CUDA)
+        pool = make_preproc_pool() if n_struct >= 64 else None
+        if pool is not None:
+            stack.enter_context(pool)
+        for lo, hi in bounds:
+            t0 = time.time()
+            frames = read_xyz_at(xyz_file, offsets[lo:hi], energy_key=energy_key, spin_mode=calc.spin_mode)
+            tm["read"] += time.time() - t0
+            t0 = time.time()
+            structures = preprocess_structures(frames, pp_config, np_dtype, pool=pool)
+            del frames
+            chunk = _chunk_arrays(structures, np_dtype, calc.spin_mode)
+            del structures
+            tm["neighbors"] += time.time() - t0
+            if batch_size is None:
+                batch_size = _auto_batch_size(calc, dt, chunk, n_struct, progress.write) \
+                    if torch.device(device).type == "cuda" else 1000
+            t0 = time.time()
+            (e_pred, f_pred, v_pred, m_pred, tau_pred,
+             d_pred, batch_size) = _predict_chunk(
+                calc, chunk, batch_size, device, dt, backend, output_descriptor, log, progress)
+            if torch.device(device).type == "cuda":
+                torch.cuda.synchronize()
+            tm["compute"] += time.time() - t0
+            if "first_chunk" not in tm:
+                tm["first_chunk"] = time.time() - t0     # includes kernel warm-up of this process
+            t0 = time.time()
+            nat = chunk["natoms"].astype(np.float64)
+            e_ref_pa = chunk["energy_ref"] / nat
+            np.savetxt(fh["energy_train.out"], np.column_stack([e_pred, e_ref_pa]), fmt="%.16g")
+            np.savetxt(fh["force_train.out"], np.column_stack([f_pred, chunk["forces_ref"]]), fmt="%.16g")
+            np.savetxt(fh["virial_train.out"], np.column_stack([v_pred, chunk["virial_ref"]]), fmt="%.16g")
+            # Stress (GPa) = +virial_total / V * EV_PER_A3_TO_GPa, matching GPUMD's
+            # convention so stress and virial carry the same sign (see
+            # _stress_from_virial). Missing references keep the -1e6 sentinel unscaled.
+            nat_col, vol_col = nat[:, None], chunk["volumes"][:, None]
+            np.savetxt(fh["stress_train.out"], np.column_stack([
+                _stress_from_virial(v_pred, nat_col, vol_col, keep_missing=False),
+                _stress_from_virial(chunk["virial_ref"], nat_col, vol_col, keep_missing=True)]),
+                fmt="%.16g")
+            if d_pred is not None:
+                np.savetxt(fh["descriptor.out"], d_pred, fmt="%.16g")
+            if calc.spin_mode:
+                np.savetxt(fh["mforce_train.out"],
+                           np.column_stack([m_pred, chunk["mforces_ref"]]),
+                           fmt="%.16g")
+                np.savetxt(fh["tau_train.out"],
+                           np.column_stack([tau_pred, chunk["tau_ref"]]),
+                           fmt="%.16g")
+            _accum("e", e_pred - e_ref_pa)
+            _accum("f", (f_pred - chunk["forces_ref"]).ravel())
+            vmask = (chunk["virial_mask"] if calc.spin_mode == 1 else
+                     chunk["virial_ref"][:, 0] > _MISSING_VIRIAL / 2)
+            _accum("v", (v_pred[vmask] - chunk["virial_ref"][vmask]).ravel())
+            if calc.spin_mode:
+                _accum("m", (m_pred - chunk["mforces_ref"]).ravel())
+                _accum("t", (tau_pred - chunk["tau_ref"]).ravel())
+            tm["write"] += time.time() - t0
+            del chunk, e_pred, f_pred, v_pred, m_pred, tau_pred, d_pred
     return acc, tm, batch_size
 
 
-def _metrics_table(acc, log):
+def _metrics_table(acc, log, spin_mode):
     rows = []
     fields = [("e", "Energy (eV/atom)", "frames", 1),
               ("f", "Force  (eV/A)", "atoms", 3),
-              ("v", "Virial (eV/atom)", "frames", 6),
+              ("v", "Virial (eV/atom)", "frames", 9 if spin_mode == 1 else 6),
               ("m", "MForce (eV/muB)", "atoms", 3),
               ("t", "Tau    (eV)", "atoms", 3)]
     for key, label, per, width in fields:
@@ -549,7 +595,7 @@ def predict_dataset(
     the next chunk is touched. Host memory is therefore bounded by the chunk
     size and device memory by the batch size — any dataset finishes on any
     machine, only the wall time differs. Outputs are identical to the former
-    whole-dataset path.
+    whole-dataset path. Previous outputs are kept until prediction succeeds.
 
     ``spin_wall`` accepts a numeric override for both walls, using the same
     lower/upper groups as ``NEPCalculator``. It defaults to the model values.
@@ -557,8 +603,9 @@ def predict_dataset(
     Outputs (per-atom for energy and virial; per-atom raw for forces):
       - energy_train.out:  e_pred  e_target              (eV/atom, per frame)
       - force_train.out:   fx fy fz  fx_t fy_t fz_t      (eV/A, per atom)
-      - virial_train.out:  xx yy zz xy yz zx (pred, ref) (eV/atom, per frame)
-      - stress_train.out:  same layout in GPa (GPUMD sign convention)
+      - virial_train.out:  per-frame virial (pred, ref), eV/atom. Spin uses row-major nine;
+        ordinary NEP uses xx yy zz xy yz zx.
+      - stress_train.out:  six components in GPa (symmetrized for Spin) (GPUMD sign convention)
       - descriptor.out (only when ``output_descriptor != 0``):
           mode 1 — per-frame averaged scaled descriptor, one row per frame
           mode 2 — per-atom scaled descriptor, one row per atom
@@ -614,17 +661,21 @@ def predict_dataset(
          f"{int(natoms_all.sum())} atoms, {n_chunks} chunk(s) of "
          f"~{chunk_atoms} atoms, energy label: {energy_key})")
     # 2-5) streamed chunks -> rows appended to the output files
-    progress = _Progress(n_struct, verbose)
-    acc, tm, _ = _predict_frames(calc, xyz_file, offsets, natoms_all, output_dir, dt, np_dtype,
-                                 device, backend, batch_size, chunk_atoms, energy_key,
-                                 output_descriptor, progress, _log)
-    progress.close()
+    with _prediction_output(output_dir) as staging:
+        progress = _Progress(n_struct, verbose)
+        try:
+            acc, tm, _ = _predict_frames(
+                calc, xyz_file, offsets, natoms_all, staging, dt, np_dtype,
+                device, backend, batch_size, chunk_atoms, energy_key,
+                output_descriptor, progress, _log)
+        finally:
+            progress.close()
     for k in ("read", "neighbors", "compute", "write"):
         _log(f"  {k + ':':12s} {tm[k]:5.1f}s" + (f"   (first chunk incl. warm-up {tm['first_chunk']:.1f}s)" if k == "compute" and "first_chunk" in tm else ""))
     _log(f"  TOTAL:       {time.time() - t_total:5.1f}s   "
          f"-> {output_dir}/(energy|force|virial|stress)_train.out")
     if verbose:
-        _metrics_table(acc, _log)
+        _metrics_table(acc, _log, calc.spin_mode)
 
 
 def predict_dataset_sharded(
@@ -691,6 +742,22 @@ def predict_dataset_sharded(
         if verbose and is_main:
             print(msg, flush=True)
 
+    @contextmanager
+    def _propagate_rank_errors():
+        error = None
+        try:
+            yield
+        except Exception as exc:
+            error = exc
+        # No rank can leave for process-group teardown while peers are computing.
+        errors = [None] * world_size
+        dist.all_gather_object(errors, None if error is None else str(error))
+        if error is not None:
+            raise error
+        for failed_rank, message in enumerate(errors):
+            if message is not None:
+                raise RuntimeError(f"Prediction failed on rank {failed_rank}: {message}")
+
     dt = torch.float64 if dtype == "float64" else torch.float32
     np_dtype = np.float64 if dtype == "float64" else np.float32
     if chunk_atoms is None:
@@ -700,11 +767,12 @@ def predict_dataset_sharded(
 
     # ---- rank 0 indexes, everyone gets (offsets, natoms) ----
     t0 = time.time()
-    if is_main:
-        offs_np, nat_np = index_xyz(xyz_file)
-        n_all_t = torch.tensor([len(offs_np)], dtype=torch.long, device=bcast_dev)
-    else:
-        n_all_t = torch.zeros(1, dtype=torch.long, device=bcast_dev)
+    with _propagate_rank_errors():
+        if is_main:
+            offs_np, nat_np = index_xyz(xyz_file)
+            n_all_t = torch.tensor([len(offs_np)], dtype=torch.long, device=bcast_dev)
+        else:
+            n_all_t = torch.zeros(1, dtype=torch.long, device=bcast_dev)
     dist.broadcast(n_all_t, 0)
     n_all = int(n_all_t.item())
     idx_t = torch.empty(2, n_all, dtype=torch.long, device=bcast_dev)
@@ -723,57 +791,57 @@ def predict_dataset_sharded(
          f"{world_size} ranks, ~{int(cum[-1]) // world_size} atoms each, "
          f"chunks of ~{chunk_atoms} atoms, energy label: {energy_key})")
 
-    calc = NEPCalculator(model_file, dtype=dt, device=device, spin_wall=spin_wall)
-    backend = ops.resolve_backend("auto", num_types=calc.num_types,
-                                  device_type=torch.device(device).type)
-    t_setup = time.time() - t_total          # dist init + index broadcast + model load
-    part_dir = os.path.join(output_dir, ".parts", f"rank{rank:04d}")
-    progress = _Progress(hi - lo, verbose and is_main)
-    acc, tm, _ = _predict_frames(calc, xyz_file, offsets[lo:hi], natoms_all[lo:hi], part_dir,
-                                 dt, np_dtype, device, backend, batch_size, chunk_atoms,
-                                 energy_key, output_descriptor, progress, _log)
-    progress.close()
-    t_pred = time.time() - t_total
-    if verbose or os.environ.get("TORCHNEP_PREDICT_RANK_TIMING") == "1":
-        print(f"  [rank {rank}/{world_size}] frames {lo}-{hi - 1} ({int(cum[hi] - cum[lo])} atoms): "
-              f"setup {t_setup:.1f}s read {tm['read']:.1f}s neighbors {tm['neighbors']:.1f}s "
-              f"compute {tm['compute']:.1f}s (first chunk {tm.get('first_chunk', 0.0):.1f}s) "
-              f"write {tm['write']:.1f}s total {t_pred:.1f}s", flush=True)
+    with ExitStack() as stack:
+        with _propagate_rank_errors():
+            calc = NEPCalculator(model_file, dtype=dt, device=device, spin_wall=spin_wall)
+            backend = ops.resolve_backend("auto", num_types=calc.num_types,
+                                          device_type=torch.device(device).type)
+            t_setup = time.time() - t_total
+            os.makedirs(output_dir, exist_ok=True)
+            part_dir = stack.enter_context(tempfile.TemporaryDirectory(
+                prefix=".predict-rank-", dir=os.path.abspath(output_dir)))
+            progress = _Progress(hi - lo, verbose and is_main)
+            try:
+                acc, tm, _ = _predict_frames(
+                    calc, xyz_file, offsets[lo:hi], natoms_all[lo:hi], part_dir,
+                    dt, np_dtype, device, backend, batch_size, chunk_atoms,
+                    energy_key, output_descriptor, progress, _log)
+            finally:
+                progress.close()
+        t_pred = time.time() - t_total
+        if verbose or os.environ.get("TORCHNEP_PREDICT_RANK_TIMING") == "1":
+            print(f"  [rank {rank}/{world_size}] frames {lo}-{hi - 1} ({int(cum[hi] - cum[lo])} atoms): "
+                  f"setup {t_setup:.1f}s read {tm['read']:.1f}s neighbors {tm['neighbors']:.1f}s "
+                  f"compute {tm['compute']:.1f}s (first chunk {tm.get('first_chunk', 0.0):.1f}s) "
+                  f"write {tm['write']:.1f}s total {t_pred:.1f}s", flush=True)
 
-    # ---- global metrics (sum of squares / abs / counts) ----
-    metric_keys = ("e", "f", "v", "m", "t") if calc.spin_mode else ("e", "f", "v")
-    vec = torch.tensor([v for k in metric_keys for v in acc[k]], dtype=torch.float64,
-                       device=bcast_dev)
-    dist.all_reduce(vec, op=dist.ReduceOp.SUM)
-    g = vec.cpu().numpy()
-    acc_g = {k: [float(g[3 * i]), float(g[3 * i + 1]), int(g[3 * i + 2])]
-             for i, k in enumerate(metric_keys)}
-    dist.barrier()
-    # ---- rank 0 concatenates the parts in rank order ----
-    if is_main:
-        import shutil
-        t0 = time.time()
-        names = ["energy_train.out", "force_train.out", "virial_train.out", "stress_train.out"]
-        if calc.spin_mode:
-            names.extend(["mforce_train.out", "tau_train.out"])
-        if output_descriptor:
-            names.append("descriptor.out")
-        for name in names:
-            with open(os.path.join(output_dir, name), "w") as dst:
-                for r in range(world_size):
-                    src = os.path.join(output_dir, ".parts", f"rank{r:04d}", name)
-                    if os.path.exists(src):
-                        with open(src) as s:
-                            shutil.copyfileobj(s, dst, 1 << 22)
-        shutil.rmtree(os.path.join(output_dir, ".parts"), ignore_errors=True)
-        _log(f"  rank 0 share: read {tm['read']:.1f}s neighbors {tm['neighbors']:.1f}s "
-             f"compute {tm['compute']:.1f}s write {tm['write']:.1f}s; "
-             f"all ranks done in {t_pred:.1f}s; merge {time.time() - t0:.1f}s")
-        _log(f"  TOTAL:       {time.time() - t_total:5.1f}s   "
-             f"-> {output_dir}/(energy|force|virial|stress)_train.out")
-        if verbose:
-            _metrics_table(acc_g, _log)
-    dist.barrier()
+        # ---- global metrics (sum of squares / abs / counts) ----
+        metric_keys = ("e", "f", "v", "m", "t") if calc.spin_mode else ("e", "f", "v")
+        vec = torch.tensor([v for k in metric_keys for v in acc[k]], dtype=torch.float64,
+                           device=bcast_dev)
+        dist.all_reduce(vec, op=dist.ReduceOp.SUM)
+        g = vec.cpu().numpy()
+        acc_g = {k: [float(g[3 * i]), float(g[3 * i + 1]), int(g[3 * i + 2])]
+                 for i, k in enumerate(metric_keys)}
+        part_dirs = [None] * world_size
+        dist.all_gather_object(part_dirs, part_dir)
+        with _propagate_rank_errors():
+            if is_main:
+                t0 = time.time()
+                with _prediction_output(output_dir) as staging:
+                    for name in os.listdir(part_dirs[0]):
+                        with open(staging / name, "wb") as dst:
+                            for directory in part_dirs:
+                                with open(os.path.join(directory, name), "rb") as src:
+                                    shutil.copyfileobj(src, dst, 1 << 22)
+                _log(f"  rank 0 share: read {tm['read']:.1f}s neighbors {tm['neighbors']:.1f}s "
+                     f"compute {tm['compute']:.1f}s (first chunk {tm.get('first_chunk', 0.0):.1f}s) "
+                     f"write {tm['write']:.1f}s; "
+                     f"all ranks done in {t_pred:.1f}s; merge {time.time() - t0:.1f}s")
+                _log(f"  TOTAL:       {time.time() - t_total:5.1f}s   "
+                     f"-> {output_dir}/(energy|force|virial|stress)_train.out")
+                if verbose:
+                    _metrics_table(acc_g, _log, calc.spin_mode)
 
 
 # ---------------------------------------------------------------------------
@@ -796,7 +864,7 @@ def predict_from_store(model, data_store, output_dir: str,
     ``predict_dataset``):
       energy_train.out  — per-frame (pred, ref) in eV/atom
       force_train.out   — per-atom (fx,fy,fz pred, ref) in eV/A
-      virial_train.out  — per-frame (xx,yy,zz,xy,yz,zx pred, ref) in eV/atom
+      virial_train.out  — per-frame (pred, ref) in eV/atom, nine for Spin and six for NEP
 
     ``suffix`` picks the file-name tail: "train" (default) for the training
     set, "test" for the validation set (GPUMD's *_test.out naming).
@@ -818,7 +886,7 @@ def predict_from_store(model, data_store, output_dir: str,
 
     e_pred = np.empty(n_struct, dtype=np.float64)
     f_pred = np.full((N_atoms_total, 3), np.nan, dtype=np.float64)
-    v_pred = np.empty((n_struct, 6), dtype=np.float64)
+    v_pred = np.empty((n_struct, 9 if model.spin_mode == 1 else 6), dtype=np.float64)
     has_spin = model.spin_descriptor is not None
     m_pred = (np.empty((N_atoms_total, 3), dtype=np.float64)
               if has_spin else None)
@@ -848,7 +916,7 @@ def predict_from_store(model, data_store, output_dir: str,
             v_per.scatter_add_(0,
                 batch["struct_idx"].unsqueeze(-1).expand(-1, 9), r["virial"])
             v9 = v_per.cpu().numpy()
-            v_pred[start:end] = _virial9_to_6(
+            v_pred[start:end] = _virial_for_output(
                 v9, model.spin_mode
             ) / nat_slice[:, None]
 
@@ -883,40 +951,20 @@ def predict_from_store(model, data_store, output_dir: str,
         if has_spin and data_store.has_tau_flag[i]:
             tau_ref[a_lo:a_hi] = data_store.tau[i].cpu().numpy()
 
-    virial_ref = np.full((n_struct, 6), _MISSING_VIRIAL, dtype=np.float64)
+    virial_ref = np.full((n_struct, 9 if model.spin_mode == 1 else 6), _MISSING_VIRIAL, dtype=np.float64)
     for i in range(n_struct):
         if data_store.has_virial_flag[i]:
             v9 = data_store.virial[i].cpu().numpy().flatten()  # length-9
             n = float(nat_arr[i])
-            virial_ref[i] = _virial9_to_6(
+            virial_ref[i] = _virial_for_output(
                 v9[None, :], model.spin_mode
             )[0] / n
 
-    os.makedirs(output_dir, exist_ok=True)
     t_write = time.time()
-    np.savetxt(os.path.join(output_dir, f"energy_{suffix}.out"),
-               np.column_stack([e_pred, e_ref_pa]), fmt="%.16g")
-    np.savetxt(os.path.join(output_dir, f"force_{suffix}.out"),
-               np.column_stack([f_pred, forces_ref]), fmt="%.16g")
-    np.savetxt(os.path.join(output_dir, f"virial_{suffix}.out"),
-               np.column_stack([v_pred, virial_ref]), fmt="%.16g")
-    if has_spin:
-        np.savetxt(os.path.join(output_dir, f"mforce_{suffix}.out"),
-                   np.column_stack([m_pred, mforces_ref]), fmt="%.16g")
-        np.savetxt(os.path.join(output_dir, f"tau_{suffix}.out"),
-                   np.column_stack([tau_pred, tau_ref]), fmt="%.16g")
-
-    # Stress (GPa) = +virial_total / V * conversion (GPUMD sign; see
-    # predict_dataset / _stress_from_virial). Missing refs keep -1e6 unscaled.
     vol_arr = data_store.volumes.detach().cpu().numpy().astype(np.float64)
-    nat_col = nat_arr.astype(np.float64)[:, None]
-    vol_col = vol_arr[:, None]
-    stress_pred = _stress_from_virial(v_pred, nat_col, vol_col,
-                                      keep_missing=False)
-    stress_ref = _stress_from_virial(virial_ref, nat_col, vol_col,
-                                     keep_missing=True)
-    np.savetxt(os.path.join(output_dir, f"stress_{suffix}.out"),
-               np.column_stack([stress_pred, stress_ref]), fmt="%.16g")
+    _write_predictions(output_dir, nat_arr, vol_arr,
+                       e_pred, e_ref_pa, f_pred, forces_ref, v_pred, virial_ref,
+                       m_pred, mforces_ref, tau_pred, tau_ref, suffix=suffix)
 
     _log(f"  write:    {time.time() - t_write:5.1f}s   "
          f"-> {output_dir}/(energy|force|virial|stress)_{suffix}.out")
@@ -946,7 +994,7 @@ def _compute_local_predictions(model, data_store, batch_size):
 
     e_pred = np.zeros(n_struct, dtype=np.float64)
     f_pred = np.zeros((N_atoms_local, 3), dtype=np.float64)
-    v_pred = np.zeros((n_struct, 6), dtype=np.float64)
+    v_pred = np.zeros((n_struct, 9 if model.spin_mode == 1 else 6), dtype=np.float64)
     has_spin = model.spin_descriptor is not None
     m_pred = (np.zeros((N_atoms_local, 3), dtype=np.float64)
               if has_spin else None)
@@ -972,7 +1020,7 @@ def _compute_local_predictions(model, data_store, batch_size):
             v_per = torch.zeros(B, 9, dtype=dtype, device=dev)
             v_per.scatter_add_(
                 0, batch["struct_idx"].unsqueeze(-1).expand(-1, 9), r["virial"])
-            v_pred[start:end] = (_virial9_to_6(
+            v_pred[start:end] = (_virial_for_output(
                 v_per.cpu().numpy(), model.spin_mode)
                                  / nat_slice[:, None])
 
@@ -1006,12 +1054,12 @@ def _compute_local_predictions(model, data_store, batch_size):
         if has_spin and data_store.has_tau_flag[i]:
             tau_ref[a_lo:a_hi] = data_store.tau[i].cpu().numpy()
 
-    virial_ref = np.full((n_struct, 6), _MISSING_VIRIAL, dtype=np.float64)
+    virial_ref = np.full((n_struct, 9 if model.spin_mode == 1 else 6), _MISSING_VIRIAL, dtype=np.float64)
     for i in range(n_struct):
         if data_store.has_virial_flag[i]:
             v9 = data_store.virial[i].cpu().numpy().flatten()
             n = float(nat_arr[i])
-            virial_ref[i] = _virial9_to_6(
+            virial_ref[i] = _virial_for_output(
                 v9[None, :], model.spin_mode
             )[0] / n
 
@@ -1031,36 +1079,33 @@ def _compute_local_predictions(model, data_store, batch_size):
     return result
 
 
-def _write_predictions(output_dir: str, n_total_frames: int,
-                       natoms, volumes,
+def _write_predictions(output_dir: str, natoms, volumes,
                        e_pred, e_ref, f_pred, f_ref, v_pred, v_ref,
                        m_pred=None, m_ref=None, t_pred=None, t_ref=None,
                        suffix: str = "train"):
-    """Write the four *_{suffix}.out files in frame-order. All arrays are
-    already in global input-xyz order (frame 0 first)."""
-    os.makedirs(output_dir, exist_ok=True)
+    """Publish the prediction files from arrays in global input order."""
+    with _prediction_output(output_dir) as staging:
+        np.savetxt(os.path.join(staging, f"energy_{suffix}.out"),
+                   np.column_stack([e_pred, e_ref]), fmt="%.16g")
+        np.savetxt(os.path.join(staging, f"force_{suffix}.out"),
+                   np.column_stack([f_pred, f_ref]), fmt="%.16g")
+        np.savetxt(os.path.join(staging, f"virial_{suffix}.out"),
+                   np.column_stack([v_pred, v_ref]), fmt="%.16g")
+        if m_pred is not None:
+            np.savetxt(os.path.join(staging, f"mforce_{suffix}.out"),
+                       np.column_stack([m_pred, m_ref]), fmt="%.16g")
+            np.savetxt(os.path.join(staging, f"tau_{suffix}.out"),
+                       np.column_stack([t_pred, t_ref]), fmt="%.16g")
 
-    np.savetxt(os.path.join(output_dir, f"energy_{suffix}.out"),
-               np.column_stack([e_pred, e_ref]), fmt="%.16g")
-    np.savetxt(os.path.join(output_dir, f"force_{suffix}.out"),
-               np.column_stack([f_pred, f_ref]), fmt="%.16g")
-    np.savetxt(os.path.join(output_dir, f"virial_{suffix}.out"),
-               np.column_stack([v_pred, v_ref]), fmt="%.16g")
-    if m_pred is not None:
-        np.savetxt(os.path.join(output_dir, f"mforce_{suffix}.out"),
-                   np.column_stack([m_pred, m_ref]), fmt="%.16g")
-        np.savetxt(os.path.join(output_dir, f"tau_{suffix}.out"),
-                   np.column_stack([t_pred, t_ref]), fmt="%.16g")
-
-    # Stress (GPa), GPUMD sign (+virial/V); missing refs keep -1e6 unscaled.
-    nat_col = natoms.astype(np.float64)[:, None]
-    vol_col = volumes[:, None]
-    stress_pred = _stress_from_virial(v_pred, nat_col, vol_col,
-                                      keep_missing=False)
-    stress_ref = _stress_from_virial(v_ref, nat_col, vol_col,
-                                     keep_missing=True)
-    np.savetxt(os.path.join(output_dir, f"stress_{suffix}.out"),
-               np.column_stack([stress_pred, stress_ref]), fmt="%.16g")
+        # Stress (GPa), GPUMD sign (+virial/V); missing refs keep -1e6 unscaled.
+        nat_col = natoms.astype(np.float64)[:, None]
+        vol_col = volumes[:, None]
+        stress_pred = _stress_from_virial(v_pred, nat_col, vol_col,
+                                          keep_missing=False)
+        stress_ref = _stress_from_virial(v_ref, nat_col, vol_col,
+                                         keep_missing=True)
+        np.savetxt(os.path.join(staging, f"stress_{suffix}.out"),
+                   np.column_stack([stress_pred, stress_ref]), fmt="%.16g")
 
 
 def predict_from_store_sharded(model, data_store, local_global_idx,
@@ -1136,8 +1181,8 @@ def predict_from_store_sharded(model, data_store, local_global_idx,
     volumes_g = np.zeros(n_total_frames, dtype=np.float64)
     e_pred_g = np.full(n_total_frames, np.nan)
     e_ref_g  = np.full(n_total_frames, np.nan)
-    v_pred_g = np.full((n_total_frames, 6), np.nan)
-    v_ref_g  = np.full((n_total_frames, 6), _MISSING_VIRIAL)
+    v_pred_g = np.full((n_total_frames, local["v_pred"].shape[1]), np.nan)
+    v_ref_g  = np.full((n_total_frames, local["v_pred"].shape[1]), _MISSING_VIRIAL)
 
     # First pass: frame-level arrays + natoms (to size the atom-level arrays).
     for part in gathered:
@@ -1178,8 +1223,7 @@ def predict_from_store_sharded(model, data_store, local_global_idx,
                 t_ref_g[ga:gb] = part["t_ref"][la:lb]
 
     t_write = time.time()
-    _write_predictions(output_dir, n_total_frames,
-                       natoms_g, volumes_g,
+    _write_predictions(output_dir, natoms_g, volumes_g,
                        e_pred_g, e_ref_g,
                        f_pred_g, f_ref_g,
                        v_pred_g, v_ref_g,

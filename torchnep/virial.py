@@ -15,30 +15,22 @@ import torch
 VIRIAL6_INDICES = (0, 4, 8, 1, 5, 6)
 
 
-def virial6_for_labels(virial: torch.Tensor, spin_mode: int) -> torch.Tensor:
-    """Project a raw9 virial onto the six components compared with labels.
+def virial_for_loss(virial: torch.Tensor, spin_mode: int) -> torch.Tensor:
+    """Compare all nine Spin components and the ordinary NEP six-vector."""
+    return virial if spin_mode == 1 else virial[..., VIRIAL6_INDICES]
 
-    Spin models compare the symmetric strain derivative supplied by DFT
-    labels while leaving the antisymmetric raw virial available internally.
-    Ordinary models retain their established six-component projection.
-    """
-    if virial.shape[-1] != 9:
-        raise ValueError("virial projection expects a row-major raw9 tensor")
+
+def virial_for_stress(diff: torch.Tensor, spin_mode: int) -> torch.Tensor:
+    """Project a virial residual from loss order to symmetric stress order."""
     if spin_mode != 1:
-        return virial[..., VIRIAL6_INDICES]
-    half = virial.new_tensor(0.5)
-    return torch.stack((
-        virial[..., 0],
-        virial[..., 4],
-        virial[..., 8],
-        half * (virial[..., 1] + virial[..., 3]),
-        half * (virial[..., 5] + virial[..., 7]),
-        half * (virial[..., 6] + virial[..., 2]),
-    ), dim=-1)
+        return diff
+    tensor = diff.unflatten(-1, (3, 3))
+    symmetric = 0.5 * (tensor + tensor.transpose(-1, -2))
+    return symmetric.flatten(-2)[..., VIRIAL6_INDICES]
 
 
 def virial9_to_6_numpy(v9: np.ndarray, spin_mode: int) -> np.ndarray:
-    """NumPy equivalent of :func:`virial6_for_labels` for output paths."""
+    """Project raw virial to the six stress components for output paths."""
     v9 = np.asarray(v9)
     if v9.shape[-1] != 9:
         raise ValueError("virial projection expects a row-major raw9 array")

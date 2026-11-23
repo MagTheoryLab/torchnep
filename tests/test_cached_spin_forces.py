@@ -145,7 +145,7 @@ def test_force_mforce_and_raw9_strain_are_energy_derivatives(epsilon):
     model,batch=_case()
     result=model.compute_properties_cached(batch,need_virial=True)
     atom=int(model.spin_dof_type_active[batch['atom_types']].nonzero()[0])
-    def energy(kind,delta):
+    def energy(kind,delta,i=0,j=0):
         b=dict(batch,need_mforce=False,need_tau=False)
         if kind=='spin':
             b['spins']=batch['spins'].clone();b['spins'][atom,0]+=delta
@@ -154,13 +154,21 @@ def test_force_mforce_and_raw9_strain_are_energy_derivatives(epsilon):
                 r=batch[field].clone()
                 if kind=='position':
                     r[:,0]+=delta*((batch['pair_j_'+prefix]==atom).to(r)-(batch['pair_i_'+prefix]==atom).to(r))
-                else:r[:,1]+=delta*r[:,0]
+                else:r[:,j]+=delta*r[:,i]
                 b[field]=r
         return model.compute_properties_cached(b,need_forces=False)['Etot'].sum()
-    for kind,expected in [('spin',result['mforces'][atom,0]),('position',result['forces'][atom,0]),
-                           ('strain',result['virial'][:,1].sum())]:
+    for kind,expected in [('spin',result['mforces'][atom,0]),('position',result['forces'][atom,0])]:
         derivative=-(energy(kind,epsilon)-energy(kind,-epsilon))/(2*epsilon)
         torch.testing.assert_close(derivative,expected,rtol=3e-5,atol=2e-7)
+    # Row vectors transform as r @ F.T; Cartesian spins stay fixed.
+    virial = result['virial'].sum(0).reshape(3, 3)
+    assert (virial - virial.T).abs().max() > 1e-6
+    for i in range(3):
+        for j in range(3):
+            derivative = -(energy('strain', epsilon, i, j)
+                           - energy('strain', -epsilon, i, j)) / (2 * epsilon)
+            torch.testing.assert_close(derivative, virial[i, j], rtol=3e-5, atol=2e-7)
+
 
 
 def _matrix_case(compress,lmax,order,soc,dtype,maximal_structural=False,cutoffs=None,device='cuda'):
@@ -327,3 +335,76 @@ def test_all_magnetic_truncations_symmetry_and_derivative_covariance(device):
                     print(f'SPIN_SYMMETRY C{compress} L{lmax} O{order} SOC{soc} passed',flush=True)
     assert passed==360
     print(f'SPIN_SYMMETRY_SUMMARY passed={passed}',flush=True)
+
+
+def test_spin_dataset_prediction_writes_full_virial_and_symmetric_stress(tmp_path, capsys):
+    from torchnep.constants import EV_PER_A3_TO_GPa
+    from torchnep.predict import predict_dataset
+
+    model_file = DATA / 'c3l2s2.nep'
+    frame = json.loads((DATA / 'c3l2s2.json').read_text())['cases']['triclinic']
+    cell = np.asarray(frame['cell']).reshape(3, 3)
+    header = ('Lattice="' + ' '.join(map(str, cell.ravel())) + '" '
+              'Properties=species:S:1:pos:R:3:spin:R:3')
+    atoms = ''.join(f"{t} {' '.join(map(str, [*r, *s]))}\n"
+                    for t, r, s in zip(frame['types'], frame['positions'], frame['spins']))
+    n = len(frame['types'])
+    xyz = tmp_path / 'test.xyz'
+    labeled = f'{n}\n{header} virial="1 2 3 4 5 6 7 8 9"\n{atoms}'
+    xyz.write_text(labeled * 2 + f'{n}\n{header}\n{atoms}')
+    predict_dataset(str(model_file), str(xyz), str(tmp_path), device='cpu',
+                    dtype='float64', output_descriptor=1)
+    virial_log, = [line for line in capsys.readouterr().out.splitlines()
+                   if line.lstrip().startswith("Virial (eV/atom)")]
+    assert virial_log.endswith("(2 frames)")
+
+    virial = np.loadtxt(tmp_path / 'virial_train.out')
+    stress = np.loadtxt(tmp_path / 'stress_train.out')
+    assert virial.shape == (3, 18)
+    assert stress.shape == (3, 12)
+    model, batch = _case()
+    expected = _raw(model, batch)['virial'].sum(0).detach().numpy() / n
+    np.testing.assert_allclose(virial[:, :9], np.tile(expected, (3, 1)), atol=1e-10)
+    np.testing.assert_allclose(virial[0, 9:], np.arange(1, 10) / n)
+    np.testing.assert_array_equal(virial[2, 9:], np.full(9, -1e6))
+    np.testing.assert_allclose(stress[0, 6:],
+                               np.array([1, 5, 9, 3, 7, 5]) / abs(np.linalg.det(cell))
+                               * EV_PER_A3_TO_GPa)
+    np.testing.assert_array_equal(stress[2, 6:], np.full(6, -1e6))
+
+    previous = {path.name: path.read_bytes() for path in tmp_path.glob("*.out")}
+    assert set(previous) == {"energy_train.out", "force_train.out", "virial_train.out",
+                             "stress_train.out", "mforce_train.out", "tau_train.out",
+                             "descriptor.out"}
+    xyz.write_text(labeled + f'{n}\n{header} stress="0 0 0 0 0 0 0 0 0"\n{atoms}')
+    with pytest.raises(ValueError, match="NEP-Spin does not accept stress"):
+        predict_dataset(str(model_file), str(xyz), str(tmp_path), device='cpu',
+                        dtype='float64', verbose=False, output_descriptor=1, chunk_atoms=n)
+    assert {path.name: path.read_bytes() for path in tmp_path.glob("*.out")} == previous
+    assert not list(tmp_path.glob(".predict-*"))
+
+
+def test_prediction_publish_rolls_back_after_replacement_failure(tmp_path, monkeypatch):
+    from torchnep.predict import _prediction_output
+
+    previous = tmp_path / "energy_train.out"
+    previous.write_text("previous energy")
+    last = tmp_path / "virial_train.out"
+    last.write_text("previous virial")
+    replace = os.replace
+
+    def replace_file(src, dst):
+        if dst == last and src.parent == staging:
+            raise OSError("simulated publish failure")
+        replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", replace_file)
+    with pytest.raises(OSError, match="simulated publish failure"):
+        with _prediction_output(tmp_path) as staging:
+            (staging / previous.name).write_text("new energy")
+            (staging / "force_train.out").write_text("new force")
+            (staging / last.name).write_text("new virial")
+
+    assert {path.name: path.read_text() for path in tmp_path.iterdir()} == {
+        previous.name: "previous energy", last.name: "previous virial",
+    }

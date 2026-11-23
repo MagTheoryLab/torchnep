@@ -58,7 +58,7 @@ def _parse_properties_schema(comment: str):
     return schema
 
 
-def _parse_frame_block(block, energy_key="energy"):
+def _parse_frame_block(block, energy_key="energy", *, spin_mode=0):
     """Parse one frame from a list of text lines (picklable for mp.Pool).
 
     Reads extended XYZ with a ``Properties=...`` schema. In addition to the
@@ -69,7 +69,7 @@ def _parse_frame_block(block, energy_key="energy"):
     """
     natoms = int(block[0].strip())
     comment = block[1].strip()
-    frame = _parse_comment(comment, natoms, energy_key=energy_key)
+    frame = _parse_comment(comment, natoms, energy_key=energy_key, spin_mode=spin_mode)
 
     schema = _parse_properties_schema(comment)
     if schema is None or "pos" not in schema:
@@ -187,7 +187,7 @@ def index_xyz(filename: str):
             np.asarray(natoms, dtype=np.int64))
 
 
-def read_xyz_at(filename: str, offsets, energy_key: str = "energy"):
+def read_xyz_at(filename: str, offsets, energy_key: str = "energy", *, spin_mode=0):
     """Parse only the frames starting at the given byte offsets.
 
     ``offsets`` come from :func:`index_xyz`; they may be in any order — the
@@ -205,11 +205,11 @@ def read_xyz_at(filename: str, offsets, energy_key: str = "energy"):
             n = int(first)
             block = [first.decode()]
             block.extend(f.readline().decode() for _ in range(n + 1))
-            out[int(k)] = _parse_frame_block(block, energy_key=energy_key)
+            out[int(k)] = _parse_frame_block(block, energy_key=energy_key, spin_mode=spin_mode)
     return out
 
 
-def read_xyz(filename: str, energy_key: str = "energy") -> List[Dict]:
+def read_xyz(filename: str, energy_key: str = "energy", *, spin_mode=0) -> List[Dict]:
     """Read extended XYZ file (GPUMD format).
 
     Parameters
@@ -220,13 +220,15 @@ def read_xyz(filename: str, energy_key: str = "energy") -> List[Dict]:
         Name of the per-frame energy tag to read. Defaults to ``"energy"``;
         set to e.g. ``"atomization_energy"`` to use atomization energies
         instead of total energies.
+    spin_mode : int
+        Use the NEP-Spin virial input rules when set to 1.
     """
     with open(filename) as f:
         lines = f.readlines()
 
     blocks = _split_frames(lines)
     del lines
-    return [_parse_frame_block(b, energy_key=energy_key) for b in blocks]
+    return [_parse_frame_block(b, energy_key=energy_key, spin_mode=spin_mode) for b in blocks]
 
 
 def _find_quoted(comment: str, key: str):
@@ -260,7 +262,7 @@ def _find_scalar(comment: str, key: str):
     return None if match is None else match.group(1)
 
 
-def _parse_comment(comment: str, natoms: int, energy_key: str = "energy") -> Dict:
+def _parse_comment(comment: str, natoms: int, energy_key: str = "energy", *, spin_mode=0) -> Dict:
     """Parse extended XYZ comment line with strict-mode validation.
 
     Rules:
@@ -274,6 +276,7 @@ def _parse_comment(comment: str, natoms: int, energy_key: str = "energy") -> Dic
         must have exactly 9 components. If both are given, virial wins.
         stress (eV/A**3) is converted to virial (eV) as
         ``virial = -stress * |det(lattice)|`` — opposite sign convention.
+        NEP-Spin rejects stress and reads virial in row-major order.
     """
     frame = {}
 
@@ -304,13 +307,27 @@ def _parse_comment(comment: str, natoms: int, energy_key: str = "energy") -> Dic
             raise ValueError(f"invalid XYZ {key}={value}")
         frame[key] = weight
 
-    vir_str = _find_quoted(comment, "virial")
+    if spin_mode == 1:
+        # Skip unrelated quoted values when looking for comment-line keys.
+        fields = list(re.finditer(
+            r'"[^"]*"|(?<!\S)(?:(?P<stress>stress)\s*='
+            r'|virial\s*=\s*(?:"(?P<virial>[^"]*)"|(?P<invalid>)))',
+            comment, re.IGNORECASE))
+        if any(m["stress"] for m in fields):
+            raise ValueError("NEP-Spin does not accept stress labels; use nine-component virial")
+        if any(m["invalid"] is not None for m in fields):
+            raise ValueError("NEP-Spin virial must be a quoted nine-component tensor")
+        vir_str = next((m["virial"] for m in fields if m["virial"] is not None), None)
+    else:
+        vir_str = _find_quoted(comment, "virial")
     if vir_str is not None:
         vir_vals = [float(x) for x in vir_str.split()]
         if len(vir_vals) != 9:
             raise ValueError(
                 f"virial must have exactly 9 components, got {len(vir_vals)}; "
                 "comment: " + comment[:160])
+        if spin_mode == 1 and not np.isfinite(vir_vals).all():
+            raise ValueError("NEP-Spin virial must contain nine finite components")
         frame["virial"] = np.array(vir_vals)
     else:
         stress_str = _find_quoted(comment, "stress")

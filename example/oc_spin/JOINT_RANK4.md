@@ -32,8 +32,9 @@ The extra VJPs use eager autograd even when the ordinary compute is compiled.
 CUDA-graph optimizer capture is currently rejected rather than silently
 approximated. Nonzero `lambda_spin_response` is supported for energy, mforce
 and combined targets; see [response targets](RESPONSE_TARGETS.md).
-The sketch includes the weighted response residuals. E/F/V/MF/torque masks and the
-spin symmetric six-component virial convention are preserved.
+The sketch includes the weighted response residuals and uses the same
+E/F/V/MF/torque masks as training. Each labeled Spin frame contributes all
+nine per-atom virial residuals.
 
 Historical experiments used the removed spin3 descriptor and do not validate
 the current c516 descriptor. Revalidate convergence and physical responses for

@@ -8,7 +8,7 @@ import math
 import torch
 import torch.distributed as dist
 
-from .virial import virial6_for_labels as virial6_for_loss
+from .virial import virial_for_loss
 from .response_training import response_from_store
 
 
@@ -35,7 +35,7 @@ def physical_residual(model, batch, weights, backend, counts=None):
     counts = counts.to(result['Etot']).clamp_min(1)
     parts = [result['Etot'].reshape(-1) * 0]  # differentiable on empty shards
     for index, (weight, mask, dof) in enumerate(zip(
-            weights, masks, (1, 3, 6, 3, 2 if model.spin_mode == 1 else 3))):
+            weights, masks, (1, 3, 9 if model.spin_mode == 1 else 6, 3, 2 if model.spin_mode == 1 else 3))):
         if weight <= 0:
             continue
         if index == 0:
@@ -47,8 +47,8 @@ def physical_residual(model, batch, weights, backend, counts=None):
                 continue
             total = result['virial'].new_zeros((batch['num_structures'], 9))
             total.index_add_(0, batch['struct_idx'], result['virial'])
-            diff = (virial6_for_loss(total, model.spin_mode)
-                    - virial6_for_loss(batch['virial'], model.spin_mode))
+            diff = (virial_for_loss(total, model.spin_mode)
+                    - virial_for_loss(batch['virial'], model.spin_mode))
             diff = diff / batch['natoms'][:, None]
         else:
             key = ('', 'forces', '', 'mforces', 'tau')[index]
@@ -179,6 +179,8 @@ def optimizer_step(optimizer, model, batch, weights, backend, schedule, counts=N
          getattr(store, "response_energy_scale", 1e-6), float(weight))
         for _, store, weight in responses)
     token = (tuple(weights), response_contract)
+    if model.spin_mode == 1 and weights[2] > 0:
+        token += (9,)
     def residual():
         parts = [physical_residual(model, batch, weights, backend, counts)]
         world = dist.get_world_size() if dist.is_initialized() else 1

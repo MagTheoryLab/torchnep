@@ -76,7 +76,12 @@ def test_parser_default_and_rejections(tmp_path):
         path.write_text(original)
 
 
-def test_residual_includes_symmetric_virial_active_spins_and_padding():
+@pytest.mark.parametrize('label', [
+    [0] * 9,
+    [0, .2, .3, .2, 0, .4, .3, .4, 0],
+    [0, .2, .3, .2 + 1e-10, 0, .4, .3, .4, 0],
+])
+def test_residual_includes_full_virial_active_spins_and_padding(label):
     device = os.environ.get('JOINT_TEST_DEVICE', 'cpu')
     x = torch.tensor(2., dtype=torch.float64, device=device, requires_grad=True)
     class Model:
@@ -94,11 +99,14 @@ def test_residual_includes_symmetric_virial_active_spins_and_padding():
                         ('virial_mask', [True, False]), ('mforce_mask', [True, True, False]),
                         ('tau_mask', [True, True, False])]:
         batch[key] = torch.tensor(values, device=device)
+    batch['virial'][0] = x.new_tensor(label)
+    batch['virial'][1] = 100  # Missing label must contribute zero even with nonzero data.
     r = physical_residual(Model(), batch, (1, 2, 3, 4, 5), 'mulsum')
-    # E: x²/4; F,V,MF: x²; tau: 3x²/2. Inactive atom and padding excluded.
-    expected = x*x*(.25 + 2 + 3 + 4 + 5*1.5)
+    dv = x - x.new_tensor(label) / 2
+    torch.testing.assert_close(r[9:18], dv / 3**0.5, rtol=0, atol=1e-15)
+    expected = x*x*(.25 + 2 + 4 + 5*1.5) + 3 * dv.square().mean()
     torch.testing.assert_close(r.square().sum(), expected)
-    torch.testing.assert_close(torch.autograd.grad(r.square().sum(), x)[0], 2*expected/x)
+    torch.testing.assert_close(torch.autograd.grad(r.square().sum(), x)[0], torch.autograd.grad(expected, x)[0])
 
 
 def test_joint_checkpoint_rejects_removed_version():

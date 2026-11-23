@@ -166,13 +166,13 @@ class _NEPDDPShim(nn.Module):
             batch, need_forces=need_forces, need_virial=need_virial,
             backend=backend, include_baseline=False)
 
+from .virial import virial_for_loss, virial_for_stress
 from .train import (
     _BANNER, _AUTHOR,
     _backend_info, StreamDataStore, iter_collated,
     format_config_summary, resolve_training_spin_walls,
     preprocess_structures, compute_max_neighbors,
     fit_energy_baseline_frames, align_finetune_energy_reference,
-    virial6_for_loss,
     grouped_validation_indices, validate_spin_frames,
     validate_response_group_disjoint, build_data_lineage,
     load_response_dataset,
@@ -605,7 +605,7 @@ def train_nep_sharded(
         frames = None
         local_frames = read_xyz_at(
             data_file, train_offs[np.asarray(local_global_idx)],
-            energy_key=energy_key)
+            energy_key=energy_key, spin_mode=config.get("spin_mode", 0))
         _log(f"  parsed local shard ({len(local_frames)} frames) in "
              f"{time.time() - t0:.1f}s")
 
@@ -631,7 +631,7 @@ def train_nep_sharded(
                 vreal_flags[rank * n_vlocal : (rank + 1) * n_vlocal]
             _stream_valid_local = read_xyz_at(
                 data_file, voffs[np.asarray(valid_local_global_idx)],
-                energy_key=energy_key)
+                energy_key=energy_key, spin_mode=config.get("spin_mode", 0))
 
         if slim_types:
             # Global species union from the local shards (bitmask MAX).
@@ -657,7 +657,7 @@ def train_nep_sharded(
                      "nothing to remove")
 
     if not streamed:
-        frames = read_xyz(data_file, energy_key=energy_key)
+        frames = read_xyz(data_file, energy_key=energy_key, spin_mode=config.get("spin_mode", 0))
         _log(f"  read {len(frames)} structures from {data_file} "
              f"(energy label: {energy_key})")
 
@@ -672,7 +672,7 @@ def train_nep_sharded(
     if valid_file is not None:
         if os.path.samefile(data_file, valid_file):
             raise ValueError("valid_file must not be the training data file")
-        valid_frames = read_xyz(valid_file, energy_key=energy_key)
+        valid_frames = read_xyz(valid_file, energy_key=energy_key, spin_mode=config.get("spin_mode", 0))
         _log(f"  read {len(valid_frames)} validation structures "
              f"from {valid_file}")
     elif not streamed and valid_ratio is not None:
@@ -718,7 +718,7 @@ def train_nep_sharded(
     # The small response set is replicated; ordinary data remains sharded.
     # Check against full validation on every rank, including streamed loading.
     response_validation = (
-        read_xyz(valid_file, energy_key=energy_key)
+        read_xyz(valid_file, energy_key=energy_key, spin_mode=config.get("spin_mode", 0))
         if response_loss_weight > 0 and streamed and valid_file is not None
         else valid_frames)
     response_frames, valid_response_frames = load_response_dataset(
@@ -1261,6 +1261,7 @@ def train_nep_sharded(
         cur_loss_weights["response_target"] = config["spin_response_target"]
         cur_loss_weights["response_energy_scale"] = config["spin_response_energy_scale"]
     if raw_model.spin_mode == 1:
+        cur_loss_weights["virial_components"] = 9
         cur_loss_weights["generator_curve_step_balance"] = (
             "exact-per-epoch" if response_enabled else None
         )
@@ -1665,23 +1666,25 @@ def train_nep_sharded(
                         si = batch["struct_idx"].unsqueeze(-1).expand_as(
                             res["virial"])
                         v_sys.scatter_add_(0, si, res["virial"])
-                        return virial6_for_loss(
+                        return virial_for_loss(
                             v_sys, raw_model.spin_mode
                         ) / na
                     v_pred_pa = _v_pred_pa(result)
-                    v_ref_pa = virial6_for_loss(
+                    v_ref_pa = virial_for_loss(
                         batch["virial"], raw_model.spin_mode
                     ) / na
                     dv = (v_pred_pa - v_ref_pa) * vmf
-                    # 6 components per frame -> divide by (6 * n_v_g)
-                    loss = loss + cur_pref_v * (dv ** 2).sum() * ws / (6.0 * cg[2])
-                    m_lv = (dv ** 2).sum() / 6.0
+                    v_sse = dv.square().sum()
+                    n_vcomp = dv.shape[1]
+                    m_lv = v_sse / n_vcomp
+                    loss = loss + cur_pref_v * v_sse * ws / (n_vcomp * cg[2])
                     # Stress (eV/A**3) = virial_total / V. Sign cancels in MSE.
                     # clamp: masked-out frames may carry volume 0 — their
                     # contribution is already zeroed by the mask factor.
                     scale = (batch["natoms"]
                              / batch["volumes"].clamp(min=1e-9)).unsqueeze(-1)
-                    m_ls = ((dv * scale) ** 2).sum() / 6.0
+                    s_diff = virial_for_stress(dv, raw_model.spin_mode)
+                    m_ls = (s_diff * scale).square().sum() / s_diff.shape[1]
 
                 if mmf is not None and batch["has_m"]:
                     masked_m_diff = m_diff * mmf

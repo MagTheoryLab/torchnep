@@ -202,15 +202,15 @@ def refine_response(config_file, data_file, model_file, *, output_dir,
     out = Path(output_dir)
     if out.exists() and any(out.iterdir()):
         raise ValueError("response_refine requires an empty output_dir; never overwrites a prior run")
-    valid_frames = read_xyz(valid_file, energy_key=energy_key) if valid_file else None
+    valid_frames = read_xyz(valid_file, energy_key=energy_key, spin_mode=1) if valid_file else None
     response, valid_response = load_response_dataset(cfg, str(data_file), valid_frames,
                                                       energy_key=energy_key)
-    frames = read_xyz(str(data_file), energy_key=energy_key)
+    frames = read_xyz(str(data_file), energy_key=energy_key, spin_mode=1)
     if not frames:
         raise ValueError("Refinement requires nonempty train.xyz")
     retention_path = Path(data_file).parent/"retention.xyz"
     indices = np.linspace(0, len(frames)-1, min(256,len(frames)), dtype=int).tolist()
-    retention = read_xyz(str(retention_path), energy_key=energy_key) if retention_path.exists() else [frames[i] for i in indices]+response
+    retention = read_xyz(str(retention_path), energy_key=energy_key, spin_mode=1) if retention_path.exists() else [frames[i] for i in indices]+response
     if valid_frames:
         def identity(f):
             return (tuple(f["species"]), *(np.round(np.asarray(f[k], dtype=np.float64),8).tobytes()

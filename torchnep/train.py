@@ -45,7 +45,7 @@ from typing import List, Dict, Optional
 from torch.optim.swa_utils import AveragedModel
 
 from .model import NEPModel, slim_model, gpumd_init_parameters
-from .virial import virial6_for_labels as virial6_for_loss
+from .virial import virial_for_loss, virial_for_stress
 from .data import (read_xyz, parse_nep_in, valid_split_indices,
                    stratified_split_indices, build_neighbor_list_np)
 from . import ops
@@ -1136,7 +1136,7 @@ def load_response_dataset(config, data_file, valid_frames, energy_key="energy"):
     path = response_data_path(data_file)
     if not os.path.isfile(path):
         raise ValueError("lambda_spin_response > 0 requires response.xyz beside train.xyz")
-    frames = read_xyz(path, energy_key=energy_key)
+    frames = read_xyz(path, energy_key=energy_key, spin_mode=1)
     for index, frame in enumerate(frames):
         required = ("energy", "forces", "spins", "mforces")
         missing = [key for key in required if key not in frame]
@@ -1718,18 +1718,19 @@ def _accumulate_true_loss_sums(data_store, batch_size, raw_model,
                         si = batch["struct_idx"].unsqueeze(-1).expand_as(v_atom)
                         v_sys.scatter_add_(0, si, v_atom)
                         na = batch["natoms"][v_mask].unsqueeze(-1)
-                        v_pred6 = virial6_for_loss(
+                        v_pred = virial_for_loss(
                             v_sys, raw_model.spin_mode
                         )
-                        v_ref6 = virial6_for_loss(
+                        v_ref = virial_for_loss(
                             batch["virial"], raw_model.spin_mode
                         )
-                        v_diff = (v_pred6[v_mask] - v_ref6[v_mask]) / na
+                        v_diff = (v_pred[v_mask] - v_ref[v_mask]) / na
                         sum_lv += (v_diff ** 2).mean(dim=1).sum().item()
                         # Stress (eV/A**3) = virial_per_atom * natoms / V.
                         s_scale = (batch["natoms"][v_mask]
                                    / batch["volumes"][v_mask]).unsqueeze(-1)
-                        sum_ls += ((v_diff * s_scale) ** 2) \
+                        s_diff = virial_for_stress(v_diff, raw_model.spin_mode)
+                        sum_ls += ((s_diff * s_scale) ** 2) \
                             .mean(dim=1).sum().item()
                         n_v += int(v_mask.sum().item())
 
@@ -2184,7 +2185,7 @@ def train_nep(
     initial_data_lineage = build_data_lineage(
         data_file, valid_file, valid_ratio, energy_key,
         config.get("lambda_spin_response", 0.0))
-    frames = read_xyz(data_file, energy_key=energy_key)
+    frames = read_xyz(data_file, energy_key=energy_key, spin_mode=config.get("spin_mode", 0))
     _log(f"  read {len(frames)} structures from {data_file} "
          f"(energy label: {energy_key})")
 
@@ -2199,7 +2200,7 @@ def train_nep(
     if valid_file is not None:
         if os.path.samefile(data_file, valid_file):
             raise ValueError("valid_file must not be the training data file")
-        valid_frames = read_xyz(valid_file, energy_key=energy_key)
+        valid_frames = read_xyz(valid_file, energy_key=energy_key, spin_mode=config.get("spin_mode", 0))
         _log(f"  read {len(valid_frames)} validation structures "
              f"from {valid_file}")
     elif valid_ratio is not None:
@@ -2633,6 +2634,7 @@ def train_nep(
         cur_loss_weights["response_target"] = config["spin_response_target"]
         cur_loss_weights["response_energy_scale"] = config["spin_response_energy_scale"]
     if raw_model.spin_mode == 1:
+        cur_loss_weights["virial_components"] = 9
         cur_loss_weights["generator_curve_step_balance"] = (
             "exact-per-epoch" if response_enabled else None
         )
@@ -3011,23 +3013,26 @@ def train_nep(
                         si = batch["struct_idx"].unsqueeze(-1).expand_as(
                             res["virial"])
                         v_sys.scatter_add_(0, si, res["virial"])
-                        return virial6_for_loss(
+                        return virial_for_loss(
                             v_sys, raw_model.spin_mode
                         ) / na
-                    v_ref_pa = virial6_for_loss(
+                    v_ref_pa = virial_for_loss(
                         batch["virial"], raw_model.spin_mode
                     ) / na
                     v_pred_pa = _v_pred_pa(result)
                     dv = (v_pred_pa - v_ref_pa) * vmf
-                    loss = loss + cur_pref_v * ((dv ** 2).sum() / (6.0 * nv_b))
-                    m_lv = (dv ** 2).sum() / 6.0
+                    v_sse = dv.square().sum()
+                    n_vcomp = dv.shape[1]
+                    m_lv = v_sse / n_vcomp
+                    loss = loss + cur_pref_v * (v_sse / (n_vcomp * nv_b))
                     # Stress RMSE (eV/A**3): convert the same diff using
                     # per-frame (natoms/volume). Sign cancels under MSE.
                     # clamp: masked-out frames may carry volume 0 — their
                     # contribution is already zeroed by the mask factor.
                     scale = (batch["natoms"]
                              / batch["volumes"].clamp(min=1e-9)).unsqueeze(-1)
-                    m_ls = ((dv * scale) ** 2).sum() / 6.0
+                    s_diff = virial_for_stress(dv, raw_model.spin_mode)
+                    m_ls = (s_diff * scale).square().sum() / s_diff.shape[1]
 
                 if has_mforces and batch["has_m"]:
                     dm = result["mforces"] - batch["mforces"]
