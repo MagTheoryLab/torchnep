@@ -253,7 +253,7 @@ CPU, higher lattice orders and compiled force tracing retain the tensor referenc
 | `response_refine` | `0` | Opt-in frozen-descriptor L-BFGS final refinement through `train_nep(..., finetune_from=...)`; float64, single device, `joint_rank4 0`. See [response refinement](example/oc_spin/RESPONSE_TARGETS.md). |
 | `response_refine_steps` | `2000` | Maximum L-BFGS iterations (line searches can evaluate the objective multiple times). |
 | `response_preserve_scale` | `5e-5 0.003 0.003` | Prediction-drift scales for E/atom, F, MF in response refinement; not DFT error estimates. |
-| `spin_response_target` | `mforce` | Response objective: `energy` (centered per-atom energy differences), `mforce` (rotation generator), or `both`. Enabled by `lambda_spin_response`; see [input and units](example/oc_spin/RESPONSE_TARGETS.md). |
+| `spin_response_target` | `mforce` | Response objective: `energy` (centered per-atom energy differences), `mforce` (rotation generator), `both`, or `contrast` (signed energy, force-mode and pressure observations). Enabled by `lambda_spin_response`; see [input and units](example/oc_spin/RESPONSE_TARGETS.md). |
 | `spin_response_energy_scale` | `1e-6` | Positive energy-response residual scale in eV/atom; choose from target resolution and label noise. Applies to `energy`/`both`. |
 
 ### Runtime arguments

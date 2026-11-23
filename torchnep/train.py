@@ -46,7 +46,7 @@ from torch.optim.swa_utils import AveragedModel
 
 from .model import NEPModel, slim_model, gpumd_init_parameters
 from .virial import virial_for_loss, virial_for_stress
-from .data import (read_xyz, parse_nep_in, valid_split_indices,
+from .data import (read_xyz, parse_nep_in, valid_split_indices, grouped_validation_indices,
                    stratified_split_indices, build_neighbor_list_np)
 from . import ops
 from . import __version__
@@ -382,17 +382,10 @@ class StreamDataStore:
             self.has_spin and "mforces" in s for s in structures]
         self.has_tau_flag = [
             self.has_spin and "tau" in s for s in structures]
-        response_names = sorted({
-            str(s["response_group"])
-            for s in structures if "response_group" in s
-        })
-        response_index = {
-            name: index for index, name in enumerate(response_names)
-        }
-        self.response_group_ids = [
-            response_index.get(str(s.get("response_group")), -1)
-            for s in structures
-        ]
+        batch_groups = [s.get("response_batch_group", s.get("response_group")) for s in structures]
+        response_names = sorted({str(key) for key in batch_groups if key is not None})
+        response_index = {name: i for i, name in enumerate(response_names)}
+        self.response_group_ids = [response_index.get(str(key), -1) for key in batch_groups]
         response_coordinates = np.asarray([
             float(s.get("response_coordinate", 0.0)) for s in structures
         ], dtype=np.float32 if dtype == torch.float32 else np.float64)
@@ -1024,40 +1017,6 @@ def fit_energy_baseline_frames(frames, type_names, *, reduce_device=None):
     return baseline
 
 
-def grouped_validation_indices(frames, valid_ratio, run_seed):
-    """Hold out whole response groups; ungrouped frames remain independent."""
-    groups = {}
-    for index, frame in enumerate(frames):
-        key = frame.get("response_group", ("frame", index))
-        groups.setdefault(key, []).append(index)
-    if len(groups) < 2:
-        raise ValueError(
-            "valid_ratio requires at least two independent response groups; "
-            "use valid_file when one group contains the whole dataset"
-        )
-    keys = list(groups)
-    generator = torch.Generator()
-    generator.manual_seed(run_seed)
-    order = torch.randperm(len(keys), generator=generator).tolist()
-    target = max(1, int(round(valid_ratio * len(frames))))
-    selected = []
-    count = 0
-    for position in order:
-        candidate = groups[keys[position]]
-        if count and count >= target:
-            break
-        if len(selected) + len(candidate) >= len(frames):
-            continue
-        selected.extend(candidate)
-        count += len(candidate)
-    if not selected or len(selected) >= len(frames):
-        raise ValueError(
-            "response-group validation split could not leave both partitions "
-            "non-empty; provide a separate valid_file"
-        )
-    return sorted(selected)
-
-
 def validate_spin_frames(frames, source_name):
     """Fail closed when an O/C dataset contains frames without spin vectors."""
     missing = [
@@ -1082,6 +1041,10 @@ def validate_response_group_disjoint(train_frames, valid_frames):
         frame["response_group"]
         for frame in valid_frames if "response_group" in frame
     }
+    shared_profiles = {f["response_profile"] for f in train_frames if "response_profile" in f} & {
+        f["response_profile"] for f in valid_frames if "response_profile" in f}
+    if shared_profiles:
+        raise ValueError(f"response profiles shared with validation: {sorted(shared_profiles)}")
     overlap = sorted(train_groups & valid_groups)
     if overlap:
         preview = ", ".join(map(str, overlap[:5]))
@@ -1090,6 +1053,26 @@ def validate_response_group_disjoint(train_frames, valid_frames):
             "train and validation files share response_group values: "
             f"{preview}{suffix}"
         )
+
+
+def validate_response_holdout(response_frames, valid_frames):
+    """Reject shared response metadata or identical configurations in the holdout."""
+    validate_response_group_disjoint(response_frames, valid_frames)
+
+    def geometry(frame):
+        return (tuple(frame["species"]),
+                np.round(frame["positions"], 8).tobytes(),
+                np.round(frame["cell"], 8).tobytes(),
+                np.round(frame.get("spins", []), 8).tobytes())
+
+    response_keys = {geometry(frame) for frame in response_frames}
+    if any(geometry(frame) in response_keys for frame in valid_frames):
+        raise ValueError("response.xyz shares a structure/spin frame with validation")
+
+
+def record_response_split(lineage, indices):
+    lineage["validation_indices_sha256"] = hashlib.sha256(
+        np.asarray(indices, dtype="<i8").tobytes()).hexdigest()
 
 
 def build_data_lineage(data_file, valid_file, valid_ratio,
@@ -1138,7 +1121,8 @@ def load_response_dataset(config, data_file, valid_frames, energy_key="energy"):
         raise ValueError("lambda_spin_response > 0 requires response.xyz beside train.xyz")
     frames = read_xyz(path, energy_key=energy_key, spin_mode=1)
     for index, frame in enumerate(frames):
-        required = ("energy", "forces", "spins", "mforces")
+        required = (("spins",) if config.get("spin_response_target") == "contrast"
+                    else ("energy", "forces", "spins", "mforces"))
         missing = [key for key in required if key not in frame]
         if missing:
             raise ValueError(
@@ -1156,19 +1140,10 @@ def load_response_dataset(config, data_file, valid_frames, energy_key="energy"):
     target = config.get("spin_response_target", "mforce")
     selected = select_response_frames(frames, active, target)
     if not selected or len(selected) != len(frames):
-        kind = "energy" if target == "energy" else "rotation"
+        kind = target if target in ("contrast", "energy") else "rotation"
         raise ValueError(f"response.xyz must contain only complete {kind} response groups")
     if valid_frames is not None:
-        validate_response_group_disjoint(selected, valid_frames)
-        # Catch identical observations with missing/renamed group metadata.
-        def geometry(frame):
-            return (tuple(frame["species"]),
-                    np.round(frame["positions"], 8).tobytes(),
-                    np.round(frame["cell"], 8).tobytes(),
-                    np.round(frame.get("spins", []), 8).tobytes())
-        heldout = {geometry(frame) for frame in valid_frames}
-        if any(geometry(frame) in heldout for frame in selected):
-            raise ValueError("response.xyz shares a structure/spin frame with validation")
+        validate_response_holdout(selected, valid_frames)
     validation = (select_response_frames(valid_frames, active, target)
                   if valid_frames is not None else [])
     return selected, validation
@@ -2207,16 +2182,16 @@ def train_nep(
         if not 0.0 < valid_ratio < 1.0:
             raise ValueError(f"valid_ratio must be in (0, 1), "
                              f"got {valid_ratio}")
-        # The same draw export_valid_split reproduces (see data.py) — the
-        # split can be exported as GPUMD-ready train.xyz/test.xyz files.
-        has_response_groups = any("response_group" in f for f in frames)
+        has_response_groups = any(
+            "response_group" in f or "response_profile" in f for f in frames)
         if config.get("spin_mode", 0) == 1 and has_response_groups:
             val_idx = grouped_validation_indices(frames, valid_ratio, run_seed)
+            record_response_split(initial_data_lineage, val_idx)
             val_set = set(val_idx)
             train_idx = [i for i in range(len(frames)) if i not in val_set]
             _log(f"  valid_ratio={valid_ratio}: held out {len(val_idx)} "
                  f"frames, {len(train_idx)} remain for training "
-                 f"(whole response groups, split drawn from run_seed)")
+                 f"(whole response groups/profiles, split drawn from run_seed)")
         elif valid_strategy == "stratified":
             metas = [(f["natoms"], f["species"]) for f in frames]
             train_idx, val_idx, st = stratified_split_indices(
@@ -2268,9 +2243,11 @@ def train_nep(
             "none; provide a group-disjoint validation response scan so "
             "nep_best is selected on the response objective")
     if response_enabled:
-        _log(f"  response target: {config['spin_response_target']}; "
-             f"energy scale: {config['spin_response_energy_scale']:g} eV/atom")
-        _log(f"  generator curves: {len(response_frames)} training frames"
+        _log(f"  response target: {config['spin_response_target']}")
+        if config["spin_response_target"] in ("energy", "both"):
+            _log(f"  energy scale: {config['spin_response_energy_scale']:g} eV/atom")
+        response_name = "signed contrasts" if config["spin_response_target"] == "contrast" else "generator curves"
+        _log(f"  {response_name}: {len(response_frames)} training frames"
              + (f", {len(valid_response_frames)} validation frames"
                 if valid_frames is not None else ""))
         _log(f"  generator objective: {GENERATOR_CURVE_SCHEMA}; "

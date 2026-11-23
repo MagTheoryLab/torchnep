@@ -129,6 +129,7 @@ def _parse_frame_block(block, energy_key="energy", *, spin_mode=0):
         "mforce", "mforces", "force_mag", "forces_mag",
         "magnetic_force", "magnetic_forces",
     ), "mforces")
+    _read_vector(("response_mode",), "response_mode")
     tangent_fields = {"spin_tangent", "response_tangent"}.intersection(schema)
     if tangent_fields:
         field = sorted(tangent_fields)[0]
@@ -347,14 +348,23 @@ def _parse_comment(comment: str, natoms: int, energy_key: str = "energy", *, spi
     # may use the remaining labels.
     for key in (
         "response_group", "response_probe", "response_branch",
-        "response_family", "response_stat_family",
+        "response_family", "response_stat_family", "response_observable", "response_geometry",
+        "response_profile", "response_profile_kind",
     ):
         value = _find_scalar(comment, key)
         if value is not None:
             frame[key] = value
     if "response_family" in frame and "response_stat_family" not in frame:
         frame["response_stat_family"] = frame["response_family"]
-    for key in ("response_coordinate", "response_path_coordinate"):
+    basis = _find_quoted(comment, "response_exclude_basis")
+    if basis is not None:
+        frame["response_exclude_basis"] = np.asarray(
+            [float(x) for x in basis.split()]
+        ).reshape(-1, 3 * natoms)
+    tensor = _find_quoted(comment, "response_tensor")
+    if tensor is not None:
+        frame["response_tensor"] = np.array([float(x) for x in tensor.split()]).reshape(3, 3)
+    for key in ("response_coordinate", "response_path_coordinate", "response_scale", "response_coefficient", "response_gain_tolerance"):
         coordinate = _find_scalar(comment, key)
         if coordinate is not None:
             try:
@@ -457,8 +467,8 @@ def parse_nep_in(filename: str) -> Dict:
             elif key == "spin_soc":
                 params["spin_soc"] = int(parts[1])
             elif key == "spin_response_target":
-                if len(parts) != 2 or parts[1] not in ("energy", "mforce", "both"):
-                    raise ValueError("spin_response_target must be energy, mforce, or both")
+                if len(parts) != 2 or parts[1] not in ("energy", "mforce", "both", "contrast"):
+                    raise ValueError("spin_response_target must be energy, mforce, both, or contrast")
                 params[key] = parts[1]
             elif key == "response_refine":
                 if len(parts) != 2 or parts[1] not in ("0", "1"):
@@ -710,6 +720,75 @@ def valid_split_indices(n_frames: int, valid_ratio: float, run_seed: int):
     return train_idx, sorted(val_set)
 
 
+def _response_split_metadata(comment):
+    return {key: value for key in ("response_group", "response_profile")
+            if (value := _find_scalar(comment, key)) is not None}
+
+
+def read_response_split_metadata(filename, offsets):
+    """Read only response group/profile tags, without keeping atom data."""
+    metadata = []
+    with open(filename, "rb") as stream:
+        for offset in offsets:
+            stream.seek(int(offset))
+            stream.readline()
+            metadata.append(_response_split_metadata(stream.readline().decode()))
+    return metadata
+
+
+def grouped_validation_indices(frames, valid_ratio, run_seed):
+    """Hold out complete response profiles and groups, with independent untagged frames."""
+    import torch
+
+    if not 0.0 < valid_ratio < 1.0:
+        raise ValueError(f"valid_ratio must be in (0, 1), got {valid_ratio}")
+    if run_seed is None:
+        raise ValueError("run_seed is required to reproduce a grouped split")
+    group_profiles = {}
+    for frame in frames:
+        group, profile = frame.get("response_group"), frame.get("response_profile")
+        if group is not None and profile is not None:
+            if group_profiles.setdefault(group, profile) != profile:
+                raise ValueError(f"response group {group!r} belongs to multiple profiles")
+    groups = {}
+    for index, frame in enumerate(frames):
+        group = frame.get("response_group")
+        profile = frame.get("response_profile", group_profiles.get(group))
+        if profile is not None:
+            key = ("profile", profile)
+        elif group is not None:
+            key = ("group", group)
+        else:
+            key = ("frame", index)
+        groups.setdefault(key, []).append(index)
+    if len(groups) < 2:
+        raise ValueError(
+            "valid_ratio requires at least two independent response groups; "
+            "use valid_file when one group contains the whole dataset"
+        )
+    keys = list(groups)
+    generator = torch.Generator()
+    generator.manual_seed(run_seed)
+    order = torch.randperm(len(keys), generator=generator).tolist()
+    target = max(1, int(round(valid_ratio * len(frames))))
+    selected = []
+    count = 0
+    for position in order:
+        candidate = groups[keys[position]]
+        if count and count >= target:
+            break
+        if len(selected) + len(candidate) >= len(frames):
+            continue
+        selected.extend(candidate)
+        count += len(candidate)
+    if not selected or len(selected) >= len(frames):
+        raise ValueError(
+            "response-group validation split could not leave both partitions "
+            "non-empty; provide a separate valid_file"
+        )
+    return sorted(selected)
+
+
 def export_valid_split(data_file: str, valid_ratio: float, run_seed: int,
                        output_dir: str = "split", strategy: str = "stratified",
                        min_stratum: int = 20):
@@ -722,15 +801,20 @@ def export_valid_split(data_file: str, valid_ratio: float, run_seed: int,
     are copied verbatim (raw text, untouched fields and precision), in
     input-file order.
 
-    ``strategy``: "random" (default) or "stratified" — see
-    :func:`stratified_split_indices`.
+    When response metadata is present, split whole groups/profiles.
+    Otherwise ``strategy`` selects "random" or "stratified".
 
     Returns ``(train_path, test_path, n_train, n_valid)``.
     """
     import os
     with open(data_file) as f:
         blocks = _split_frames(f.readlines())
-    if strategy == "stratified":
+    metadata = [_response_split_metadata(b[1]) for b in blocks]
+    if any(metadata):
+        val_idx = grouped_validation_indices(metadata, valid_ratio, run_seed)
+        val_set = set(val_idx)
+        train_idx = [i for i in range(len(blocks)) if i not in val_set]
+    elif strategy == "stratified":
         metas = []
         for b in blocks:
             na = int(b[0].split()[0])

@@ -174,7 +174,8 @@ from .train import (
     preprocess_structures, compute_max_neighbors,
     fit_energy_baseline_frames, align_finetune_energy_reference,
     grouped_validation_indices, validate_spin_frames,
-    validate_response_group_disjoint, build_data_lineage,
+    validate_response_group_disjoint, validate_response_holdout, build_data_lineage,
+    record_response_split,
     load_response_dataset,
     validate_resume_data_lineage,
     _save_checkpoint, _load_checkpoint,
@@ -549,7 +550,7 @@ def train_nep_sharded(
     _stream_valid_local = None
     _slim_keep = None
     if streamed:
-        from .data import index_xyz, read_xyz_at
+        from .data import index_xyz, read_response_split_metadata, read_xyz_at
         bcast_dev = dev if dist.get_backend() == "nccl" else torch.device("cpu")
         if is_main:
             t0 = time.time()
@@ -576,12 +577,32 @@ def train_nep_sharded(
                 "valid_file and valid_ratio are mutually exclusive")
         val_idx_s = None
         if valid_ratio is not None:
-            if valid_strategy == "stratified":
-                _log("  streamed loader: the stratified valid split needs "
-                     "full-file metadata — using the random strategy "
-                     "(same run_seed) for this large file")
-            train_idx_s, val_idx_s = valid_split_indices(
-                n_all, valid_ratio, run_seed)
+            grouped_split = [None, None]
+            if is_main and config.get("spin_mode", 0) == 1:
+                try:
+                    metadata = read_response_split_metadata(data_file, offs_all)
+                    if any(metadata):
+                        grouped_split[0] = grouped_validation_indices(
+                            metadata, valid_ratio, run_seed)
+                    del metadata
+                except (ValueError, OSError) as exc:
+                    grouped_split[1] = str(exc)
+            dist.broadcast_object_list(grouped_split, src=0)
+            grouped_indices, split_error = grouped_split
+            if split_error is not None:
+                raise ValueError(split_error)
+            if grouped_indices is not None:
+                val_idx_s = grouped_indices
+                heldout = set(val_idx_s)
+                train_idx_s = [i for i in range(n_all) if i not in heldout]
+                record_response_split(initial_data_lineage, val_idx_s)
+            else:
+                if valid_strategy == "stratified":
+                    _log("  streamed loader: the stratified valid split needs "
+                         "full-file metadata — using the random strategy "
+                         "(same run_seed) for this large file")
+                train_idx_s, val_idx_s = valid_split_indices(
+                    n_all, valid_ratio, run_seed)
             _log(f"  valid_ratio={valid_ratio}: held out {len(val_idx_s)} "
                  f"frames for validation, {len(train_idx_s)} remain for "
                  f"training (split drawn from run_seed)")
@@ -623,7 +644,7 @@ def train_nep_sharded(
             vpad = n_vlocal * world_size - n_valid_total
             vreal_flags = [True] * n_valid_total
             if vpad:
-                vperm_sh = vperm_sh + vperm_sh[:vpad]
+                vperm_sh.extend(vperm_sh[i % n_valid_total] for i in range(vpad))
                 vreal_flags.extend([False] * vpad)
             valid_local_global_idx = \
                 vperm_sh[rank * n_vlocal : (rank + 1) * n_vlocal]
@@ -679,14 +700,16 @@ def train_nep_sharded(
         if not 0.0 < valid_ratio < 1.0:
             raise ValueError(f"valid_ratio must be in (0, 1), "
                              f"got {valid_ratio}")
-        has_response_groups = any("response_group" in f for f in frames)
+        has_response_groups = any(
+            "response_group" in f or "response_profile" in f for f in frames)
         if config.get("spin_mode", 0) == 1 and has_response_groups:
             val_idx = grouped_validation_indices(frames, valid_ratio, run_seed)
+            record_response_split(initial_data_lineage, val_idx)
             val_set = set(val_idx)
             train_idx = [i for i in range(len(frames)) if i not in val_set]
             _log(f"  valid_ratio={valid_ratio}: held out {len(val_idx)} "
                  f"frames, {len(train_idx)} remain for training "
-                 f"(whole response groups, split drawn from run_seed)")
+                 f"(whole response groups/profiles, split drawn from run_seed)")
         elif valid_strategy == "stratified":
             metas = [(f["natoms"], f["species"]) for f in frames]
             train_idx, val_idx, st = stratified_split_indices(
@@ -715,14 +738,32 @@ def train_nep_sharded(
     if valid_file is not None and not streamed:
         validate_response_group_disjoint(frames, valid_frames)
     response_loss_weight = float(config.get("lambda_spin_response", 0.0))
-    # The small response set is replicated; ordinary data remains sharded.
-    # Check against full validation on every rank, including streamed loading.
-    response_validation = (
-        read_xyz(valid_file, energy_key=energy_key, spin_mode=config.get("spin_mode", 0))
-        if response_loss_weight > 0 and streamed and valid_file is not None
-        else valid_frames)
     response_frames, valid_response_frames = load_response_dataset(
-        config, data_file, response_validation, energy_key)
+        config, data_file, valid_frames, energy_key)
+    if response_frames and _stream_valid_local is not None:
+        from .response_training import select_response_frames
+
+        # Check all real held-out frames locally, then replicate only the
+        # response observations needed to score whole groups on every rank.
+        indexed_holdout = [(idx, frame) for idx, frame, real in zip(
+            valid_local_global_idx, _stream_valid_local, valid_local_real_flags) if real]
+        holdout_error = None
+        try:
+            validate_response_holdout(response_frames, [f for _, f in indexed_holdout])
+        except ValueError as exc:
+            holdout_error = str(exc)
+        observations = [(i, f) for i, f in indexed_holdout if "response_probe" in f]
+        gathered = [None] * world_size
+        dist.all_gather_object(gathered, (holdout_error, observations))
+        errors = [error for error, _ in gathered if error is not None]
+        if errors:
+            raise ValueError(errors[0])
+        ordered = sorted(item for _, part in gathered for item in part)
+        valid_response_frames = select_response_frames(
+            [frame for _, frame in ordered], config.get("spin_type"),
+            config.get("spin_response_target", "mforce"))
+        del ordered
+        del indexed_holdout, observations, gathered
     response_enabled = bool(response_frames)
     if valid_response_frames and not response_enabled:
         raise ValueError(
@@ -732,7 +773,7 @@ def train_nep_sharded(
         raise ValueError(
             "rotation response groups require stage2=1; the generator-curve "
             "objective is intentionally activated only in Stage 2")
-    if response_enabled and response_validation is not None \
+    if response_enabled and contract_valid_frames is not None \
             and not valid_response_frames:
         raise ValueError(
             "training contains rotation response groups but validation has "
@@ -741,7 +782,7 @@ def train_nep_sharded(
     if response_enabled:
         _log(f"  generator curves: {len(response_frames)} training frames"
              + (f", {len(valid_response_frames)} validation frames"
-                if valid_frames is not None else ""))
+                if contract_valid_frames is not None else ""))
         _log(f"  generator objective: {GENERATOR_CURVE_SCHEMA}; "
              "one replicated complete group per ordinary optimizer step")
     if not streamed:
@@ -774,6 +815,7 @@ def train_nep_sharded(
             orig_config = resolved_config
             config = orig_config if _slim_keep is None else slim_type_config(orig_config, _slim_keep)
 
+    del contract_train_frames, contract_valid_frames
     energy_baseline_values = None
     if resume_ckpt is None and (finetune_from is None or not config.get("spin_mode")):
         if streamed:

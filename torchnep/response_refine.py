@@ -18,7 +18,7 @@ from .data import parse_nep_in, read_xyz
 from .model import NEPModel
 from .spin_schema import read_nep_model, resolve_spin_walls
 from .response_training import (GENERATOR_CURVE_SCHEMA, configure_response_store,
-                                response_residual)
+                                response_residual, response_from_store)
 
 
 @contextmanager
@@ -188,7 +188,7 @@ def refine_response(config_file, data_file, model_file, *, output_dir,
     Publish nep_final.txt only after full E/F/MF/torque and response gates pass.
     """
     from .train import (StreamDataStore, preprocess_structures, load_response_dataset,
-                        compute_max_neighbors)
+                        compute_max_neighbors, evaluate_generator_curves)
     started = time.perf_counter()
     cfg = parse_nep_in(config_file)
     if int(os.environ.get("WORLD_SIZE", "1")) != 1:
@@ -210,7 +210,11 @@ def refine_response(config_file, data_file, model_file, *, output_dir,
         raise ValueError("Refinement requires nonempty train.xyz")
     retention_path = Path(data_file).parent/"retention.xyz"
     indices = np.linspace(0, len(frames)-1, min(256,len(frames)), dtype=int).tolist()
-    retention = read_xyz(str(retention_path), energy_key=energy_key, spin_mode=1) if retention_path.exists() else [frames[i] for i in indices]+response
+    target = cfg.get("spin_response_target", "mforce")
+    if target == "contrast" and valid_file is not None and not valid_response:
+        raise ValueError("Contrast refinement requires complete validation contrast groups in valid_file")
+    retention_response = [f for f in response if all(k in f for k in ("energy", "forces", "mforces"))]
+    retention = read_xyz(str(retention_path), energy_key=energy_key, spin_mode=1) if retention_path.exists() else [frames[i] for i in indices]+retention_response
     if valid_frames:
         def identity(f):
             return (tuple(f["species"]), *(np.round(np.asarray(f[k], dtype=np.float64),8).tobytes()
@@ -236,6 +240,8 @@ def refine_response(config_file, data_file, model_file, *, output_dir,
     keep, _ = make_store(retention)
     vs = make_store(valid_frames)[0] if valid_frames else None
     configure_response_store(rs, cfg)
+    vrs = make_store(valid_response)[0] if target == "contrast" and valid_response else None
+    configure_response_store(vrs, cfg)
     rb = rs.collate(list(range(rs.n)))
     model = NEPModel(cfg).to(device=dev, dtype=torch.float64)
     model.load_weights_from_nep_txt(str(model_file))
@@ -249,7 +255,6 @@ def refine_response(config_file, data_file, model_file, *, output_dir,
     if not params:
         raise ValueError("No spin-active ANN parameters")
     model.eval()
-    target = cfg.get("spin_response_target", "mforce")
     scale = cfg.get("spin_response_energy_scale", 1e-6)
     preserve = cfg.get("response_preserve_scale", [5e-5,.003,.003])
     out.mkdir(parents=True, exist_ok=True)
@@ -258,15 +263,17 @@ def refine_response(config_file, data_file, model_file, *, output_dir,
     valid_base = _metrics(model, vs) if vs else None
     ec = FrozenCache(model, store)
     print("response refinement: full energy cache ready", flush=True)
-    rc = FrozenCache(model, rs, derivatives=target != "energy")
+    rc = None if target == "contrast" else FrozenCache(model, rs, derivatives=target != "energy")
     kc = FrozenCache(model, keep, derivatives=True)
-    print(f"response refinement: derivative cache ready ({kc.bytes+rc.bytes} bytes)", flush=True)
+    derivative_bytes = kc.bytes + (rc.bytes if rc is not None else 0)
+    print(f"response refinement: derivative cache ready ({derivative_bytes} bytes)", flush=True)
     old = [p.detach().clone() for p in params]
     # Test cache away from its construction point, not the tautological delta=0.
     with torch.no_grad():
         for p in params:
             p.add_(1e-5*torch.sin(torch.arange(p.numel(), device=dev, dtype=p.dtype)).reshape_as(p))
-    rc.check()
+    if rc is not None:
+        rc.check()
     kc.check()
     with torch.no_grad():
         for p, reference in zip(params, old):
@@ -276,8 +283,11 @@ def refine_response(config_file, data_file, model_file, *, output_dir,
     active = model.spin_dof_type_active[kb["atom_types"]]
     ns = torch.tensor(store.natoms, device=dev, dtype=torch.float64)
     def response_loss():
+        if target == "contrast":
+            return response_from_store(model, rb, rs, "loop").square().sum()
         return response_residual(rc.predict(), rb, target, energy_scale=scale).square().sum()
     initial_response = float(response_loss().detach())
+    initial_valid_response = evaluate_generator_curves(vrs, cfg["eval_batch_size"], model, "loop")
     steps = cfg.get("response_refine_steps", 2000)
     opt = torch.optim.LBFGS(params, lr=1, max_iter=steps, max_eval=steps*7//4,
                            history_size=50, line_search_fn="strong_wolfe",
@@ -302,7 +312,8 @@ def refine_response(config_file, data_file, model_file, *, output_dir,
     tick = time.perf_counter()
     opt.step(closure)
     optimize_seconds = time.perf_counter()-tick
-    rc.check()
+    if rc is not None:
+        rc.check()
     # Acceptance applies to the serialized potential users will run, not only
     # the higher-precision in-memory ANN. Do not reuse fixed-q caches afterward.
     maxima = compute_max_neighbors(structures)
@@ -310,36 +321,47 @@ def refine_response(config_file, data_file, model_file, *, output_dir,
     model.load_weights_from_nep_txt(str(out/"nep_refined_candidate.txt"))
     final = _metrics(model, store)
     valid_final = _metrics(model, vs) if vs else None
-    final_prediction = _live(model, rb, derivatives=target != "energy")
-    final_response = float(response_residual(final_prediction, rb, target,
-                                            energy_scale=scale).square().sum().detach())
+    if target == "contrast":
+        final_prediction = _live(model, rb, derivatives=False)
+        final_response = float(response_loss().detach())
+    else:
+        final_prediction = _live(model, rb, derivatives=target != "energy")
+        final_response = float(response_residual(final_prediction, rb, target,
+                                                energy_scale=scale).square().sum().detach())
     retention_ok = all(final[k] <= baseline[k]*1.01+1e-12 for k in baseline)
     if vs:
         retention_ok &= all(valid_final[k] <= valid_base[k]*1.01+1e-12 for k in valid_base)
-    accepted = retention_ok and final_response <= min(initial_response, 1.)
+    final_valid_response = evaluate_generator_curves(vrs, cfg["eval_batch_size"], model, "loop")
+    valid_response_ok = (vrs is None or final_valid_response <= min(initial_valid_response, 1.))
+    accepted = retention_ok and final_response <= min(initial_response, 1.) and valid_response_ok
     def digest(path):
         return hashlib.sha256(Path(path).read_bytes()).hexdigest()
-    result = dict(schema=GENERATOR_CURVE_SCHEMA, baseline=baseline, final=final,
+    result = dict(schema=("signed-contrast-v1" if target == "contrast" else GENERATOR_CURVE_SCHEMA),
+                  baseline=baseline, final=final,
                   valid_baseline=valid_base, valid_final=valid_final,
                   initial_response=initial_response, final_response=final_response,
+                  initial_valid_response=initial_valid_response,
+                  final_valid_response=final_valid_response,
+                  valid_response_pass=bool(valid_response_ok) if vrs is not None else None,
                   accepted=bool(accepted), retention_pass=bool(retention_ok),
                   response_target=target, response_energy_scale=scale,
                   preserve_scale=preserve, closures=len(history), history=history,
                   preparation_seconds=cache_seconds, optimize_seconds=optimize_seconds,
-                  total_seconds=time.perf_counter()-started, derivative_cache_bytes=kc.bytes+rc.bytes,
+                  total_seconds=time.perf_counter()-started, derivative_cache_bytes=derivative_bytes,
                   model_sha256=digest(model_file), train_sha256=digest(data_file),
                   validation_sha256=digest(valid_file) if valid_file else None,
                   response_sha256=digest(Path(data_file).parent/"response.xyz"),
                   config_sha256=digest(config_file), source_sha256=digest(__file__),
                   source_hashes={name:digest(Path(__file__).with_name(name)) for name in
-                                 ("response_refine.py","response_training.py","model.py","data.py","train.py")},
+                                 ("response_refine.py","response_training.py","contrast.py","model.py","data.py","train.py")},
                   torch_version=torch.__version__, device=str(dev),
                   gpu=torch.cuda.get_device_name(dev) if dev.type == "cuda" else None,
                   retention_sha256=digest(retention_path) if retention_path.exists() else None,
                   retention_indices=None if retention_path.exists() else indices,
                   scope="Frozen spin-active ANN refinement; full train regression is not a holdout",
                   response_pred_energy=final_prediction["Etot"].detach().cpu().tolist(),
-                  response_ref_energy=rb["energy"].cpu().tolist(),
+                  response_ref_energy=[e if has_e else None for e, has_e in
+                                       zip(rb["energy"].cpu().tolist(), rs.has_energy_flag)],
                   response_natoms=rs.natoms)
     (out/"refinement.json").write_text(json.dumps(result, indent=2))
     if accepted:

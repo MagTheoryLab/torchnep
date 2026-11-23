@@ -22,6 +22,9 @@ import numpy as np
 import torch
 
 
+from .contrast import select_contrasts, contrast_residual, _huber_residual
+
+
 GENERATOR_CURVE_WEIGHT = 0.1
 GENERATOR_CURVE_HUBER_DELTA = 1.0
 GENERATOR_CURVE_MEAN_WEIGHT = 0.25
@@ -228,6 +231,8 @@ def select_response_frames(frames, active_species=None, target="mforce"):
     they must not be relabelled as a pure angular derivative. Complete labels
     are validated by load_response_dataset even for energy-only supervision.
     """
+    if target == "contrast":
+        return select_contrasts(frames, active_species)
     if target not in ("energy", "mforce", "both"):
         raise ValueError("unknown spin_response_target")
     if target != "energy":
@@ -266,14 +271,6 @@ def configure_response_store(store, config):
         store.response_energy_scale = config.get("spin_response_energy_scale", 1e-6)
 
 
-def _huber_residual(x):
-    """Signed square root of Huber loss, finite derivative at zero."""
-    a = x.abs()
-    factor = torch.where(a <= 1, torch.full_like(a, 0.5),
-                         (a - 0.5) / a.square().clamp_min(1e-30))
-    return x * factor.sqrt()
-
-
 def response_residual(result, batch, target="mforce",
                       generator_scale=None, energy_scale=1e-6):
     """Residual with squared norm exactly equal to the response objective.
@@ -282,6 +279,8 @@ def response_residual(result, batch, target="mforce",
     No target-derived division by a vanishing MAE amplitude; no fabricated MF.
     The mforce branch preserves the existing mean-plus-shape Huber objective.
     """
+    if target == "contrast":
+        return contrast_residual(result, batch)
     if target not in ("energy", "mforce", "both"):
         raise ValueError("unknown spin_response_target")
     if not np.isfinite(energy_scale) or energy_scale <= 0:
@@ -312,10 +311,12 @@ def response_residual(result, batch, target="mforce",
 def response_from_store(model, batch, store, backend, create_graph=True,
                         generator_scale=None):
     batch = dict(batch)
-    batch["need_mforce"] = getattr(store, "response_target", "mforce") != "energy"
+    target = getattr(store, "response_target", "mforce")
+    kinds = {s[1] for s, _ in batch["contrasts"]} if target == "contrast" else set()
+    batch["need_mforce"] = target in ("mforce", "both") or "torque_slope" in kinds
     batch["need_tau"] = False
     result = model.compute_properties_cached(
-        batch, need_forces=False, need_virial=False, backend=backend,
+        batch, need_forces="force" in kinds, need_virial="pressure" in kinds, backend=backend,
         create_graph=create_graph)
     return response_residual(
         result, batch, getattr(store, "response_target", "mforce"),

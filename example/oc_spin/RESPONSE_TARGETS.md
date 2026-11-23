@@ -63,8 +63,12 @@ vary within a group. It does not create missing short-wave or long-wave labels.
 The total weight remains `lambda_spin_response`. Response supervision is
 active in Stage 2, included in epoch evaluation and best-model selection.
 Validation groups must be disjoint from training response groups and contain
-compatible response scans. Target, scale and file content enter the exact
-resume contract; use fine-tuning rather than exact resume to change them.
+compatible response scans. A ratio split keeps complete groups and profiles in
+one partition, including with streamed DDP. Streamed DDP checks the actual
+held-out frames against the response training set and scores the complete
+holdout response groups. The grouped holdout indices, target, scale and file
+content enter the exact resume contract. Older checkpoints without the grouped
+split fingerprint need a fresh run or fine-tuning.
 
 `joint_rank4` includes both ordinary and response residual Jacobians. Its
 sketch uses signed square-root Huber residuals for the mforce branch, so its
@@ -128,11 +132,94 @@ full before/after metrics. `nep_refined_candidate.txt` is always a candidate;
 `nep_final.txt` is written only if each E/F/MF/torque RMSE increases by no more
 than 1% and unweighted response loss is <=1 and no worse than initially.
 An optional validation file is kept out of fitting and must also pass the
-ordinary-quantity gate. The numerical gate is not a proof of the correct easy
-axis, spiral ground state or extrapolation: inspect physical scans separately.
+ordinary-quantity gate. For contrast refinement, a supplied validation file
+must contain complete contrast groups. The report records their initial and
+final unweighted response losses, and signing off the model also requires the
+final holdout response loss to be at most 1 and no worse than initially.
+The numerical gate is not a proof of the correct easy axis, spiral ground state
+or extrapolation: inspect physical scans separately.
 
 The initial implementation is single-process/device, float64, and fresh
 refinement only. It rejects exact resume, random holdout splitting, scaler
 recalibration, and nonempty output folders. `refinement.pt` records final
 weights and provenance, not an exact-resume optimizer checkpoint. This is a
 TorchNEP interface, not a new GPUMD/SNES input contract.
+
+### Signed contrasts for spin–lattice coupling
+
+Set `spin_response_target contrast` and `lambda_spin_response` in the same
+Stage 2 workflow above. A complete group predicts one signed combination
+of cell energies (`energy`, eV), Cartesian forces (`force`, eV/Å), or
+symmetric pressure tensors (`pressure`, positive in compression, eV/Å³).
+The response file needs spins and the corresponding reference observable.
+For a two-state force difference, put these fields on the two frame headers:
+
+```text
+response_probe=contrast response_group=pair1 response_observable=force response_coefficient=-1 response_scale=0.0003
+response_probe=contrast response_group=pair1 response_observable=force response_coefficient=1 response_scale=0.0003
+```
+
+The loss averages squared normalized contrast errors over groups. It averages
+unprojected vector or tensor errors over components within each group.
+To train a signed generalized force, supply the same Cartesian displacement
+pattern in the per-atom column `response_mode:R:3` on both frames.
+For a pressure projection use a symmetric row-major matrix on every header,
+for example `response_tensor="0 0 0 0 0 0.5 0 0.5 0"` selects Cartesian YZ.
+The trainer sums atomic virials, symmetrizes, and divides by the frame volume.
+Choose one physical residual scale per group in the units of the projected
+quantity. Projection vectors and signed coefficients retain their supplied
+normalization. Use float64 for small energy or pressure differences.
+
+Supply the finite-angle mapping and sign convention for an effective exchange
+or chiral response through the energy coefficients. All frames share species
+and atom ordering. Within each fixed geometry the coefficients sum to zero.
+To train a change of that response between two lattices, include the two spin
+stencils in one group, mark the frames with two distinct `response_geometry`
+values, and reverse the sign of one stencil. This cancels independent energy
+offsets on each lattice. A derivative also requires the displacement or strain
+increment in the coefficients. Angles, axes, cell normalization, reference
+quality, and which geometric families to reserve are dataset choices.
+
+For joint training of physically related contrasts, assign a common
+`response_profile` to their frames. A `response_profile_kind=curve` groups
+scalar observations along one scan, with separate mean and centered variation.
+A `vector` profile (default) keeps the physical zero, for example the three
+projections of a shear response on the same lattice. Scales and observable
+units must agree within a profile; complete profiles stay in one update.
+Each profile contributes one mean squared residual. An unprofiled contrast
+keeps its previous behavior.
+
+A positive `response_gain_tolerance` (e.g. `0.05`) lets a common positive
+rescaling within that fractional band contribute zero training error.
+Shape deviations perpendicular to the reference keep their full penalty.
+For a centered curve the mean may vary within the same fractional band of
+the reference mean. Flat or zero references retain an absolute residual for
+spurious variation. Set the tolerance to zero for a matched pointwise
+squared-error control with identical grouping. This loss can be used in
+the Stage 2 portion of a randomly initialized training run.
+
+Use `response_profile_kind=calibrated` for a signed signal whose confidence
+depends on its size. Here `response_scale` is a positive noise floor in the
+observable's units. Errors are normalized by the hypotenuse of the reference
+and that floor. For a scalar, the Huber penalty (threshold 0.5) starts outside
+the specified fractional tolerance of this scale. Multiple values share one
+bounded gain in the normalized metric. A squared sign margin targets at least
+half the reference magnitude (capped at one minus the tolerance), with weight
+twice the squared normalized reference. Exact predictions have zero loss even
+below the floor. Set floors from numerical repeatability when available.
+
+Use `response_profile_kind=huber` with zero gain tolerance for a tensor or a
+remaining force vector. All components share one RMS reference scale smoothed
+by the floor. A force contrast may specify `response_exclude_basis="..."` on
+both frames. Supply flattened orthonormal Cartesian rows spanning the modes
+already supervised separately. The force residual is then evaluated in the
+orthogonal complement. For strain differences keep the reference stencil
+inside each signed combination and give both endpoints the same profile.
+
+For a fixed-cell displacement pair, set `response_observable=torque_slope` and
+give both frames the same group, species order and spin texture. Set
+`response_coordinate` to the signed mode amplitude (−h or +h, Å), and supply
+real `mforce` labels in eV/μB. The group fits the central difference of the
+site torque spin × mforce on active magnetic sites. Its `response_scale` is
+in eV/Å. The coefficients follow from the coordinates. Keep all amplitudes
+and modes of a mother structure together when splitting train and validation.
