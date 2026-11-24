@@ -262,8 +262,7 @@ def test_train_nep_use_gpumd_qscaler(tmp_path):
     out_s = tmp_path / "out_self"
     train_nep(config_file=nepin, data_file=xyz, output_dir=str(out_s),
               device="cpu", precision="float64", print_interval=1, restart=False,
-              checkpoint_interval=1000, prediction_interval=1000,
-              use_gpumd_qscaler=False)
+              checkpoint_interval=1000, prediction_interval=1000)
 
     cfg = parse_nep_in(nepin)
     ds = _store(cfg)

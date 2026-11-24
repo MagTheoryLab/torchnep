@@ -262,7 +262,7 @@ def slim_type_config(config, keep):
 
 
 def resolve_gpumd_qscaler(spin_mode, requested):
-    return not spin_mode if requested is None else bool(requested)
+    return bool(spin_mode) if requested is None else bool(requested)
 
 
 def spin_projection_parameters(model):

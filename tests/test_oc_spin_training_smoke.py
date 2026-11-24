@@ -194,10 +194,11 @@ def test_gpumd_spin_scaler_reference_matches_c516(tmp_path):
         assert torch.equal(value, before[name]), name
 
 
-@pytest.mark.parametrize("use_gpumd_qscaler", [False, True])
-def test_single_device_oc_training_smoke(tmp_path, use_gpumd_qscaler):
+@pytest.mark.parametrize("use_default_scaler", [False, True])
+def test_single_device_oc_training_smoke(tmp_path, use_default_scaler):
     config, xyz, valid = _write_case(tmp_path)
     output = tmp_path / "single"
+    scaler_options = {} if use_default_scaler else {"use_gpumd_qscaler": False}
     train_nep(
         str(config),
         str(xyz),
@@ -209,7 +210,7 @@ def test_single_device_oc_training_smoke(tmp_path, use_gpumd_qscaler):
         prediction_interval=0,
         run_seed=1,
         valid_file=str(valid),
-        use_gpumd_qscaler=use_gpumd_qscaler,
+        **scaler_options,
     )
     _assert_outputs(output)
     log = (output / "output.log").read_text()
@@ -219,7 +220,7 @@ def test_single_device_oc_training_smoke(tmp_path, use_gpumd_qscaler):
     from torchnep.response_training import GENERATOR_CURVE_SCHEMA
     assert GENERATOR_CURVE_SCHEMA in log
     assert "use_gpumd_qscaler: descriptor coeffs" not in log
-    assert ("using the GPUMD c516 Spin reference" in log) == use_gpumd_qscaler
+    assert ("using the GPUMD c516 Spin reference" in log) == use_default_scaler
 
 
 def test_two_rank_oc_training_smoke(tmp_path):
@@ -275,6 +276,7 @@ def test_two_rank_oc_training_smoke(tmp_path):
     from torchnep.response_training import GENERATOR_CURVE_SCHEMA
     assert GENERATOR_CURVE_SCHEMA in log
     assert "one replicated complete group per ordinary optimizer step" in log
+    assert "using the GPUMD c516 Spin reference" in log
 
 
 def test_spin_wall_checkpoint_resume(tmp_path):

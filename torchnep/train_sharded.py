@@ -39,6 +39,7 @@ import torch
 import torch.distributed as dist
 import numpy as np
 from datetime import datetime
+from typing import Optional
 from torch.nn.parallel import DistributedDataParallel as DDP
 from torch.optim.swa_utils import AveragedModel
 
@@ -308,7 +309,7 @@ def train_nep_sharded(
     recompute_q_scaler: bool = False,
     slim_types: bool = False,
     energy_key: str = "energy",
-    use_gpumd_qscaler: bool = False,
+    use_gpumd_qscaler: Optional[bool] = None,
     run_seed: int = None,
     valid_file: str = None,
     valid_ratio: float = None,

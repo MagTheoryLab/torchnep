@@ -1993,7 +1993,7 @@ def train_nep(
     recompute_q_scaler: bool = False,
     slim_types: bool = False,
     energy_key: str = "energy",
-    use_gpumd_qscaler: bool = False,
+    use_gpumd_qscaler: Optional[bool] = None,
     run_seed: int = None,
     valid_file: str = None,
     valid_ratio: float = None,
@@ -2051,10 +2051,11 @@ def train_nep(
     energy_key : name of the comment-line tag read as the reference energy
         (default ``"energy"``). Set to ``"atomization_energy"`` to train
         against atomization energies instead of totals.
-    use_gpumd_qscaler : Default False uses the model's actual coefficients
-        to compute the scaler. True uses GPUMD's fixed descriptor reference
-        for Spin. For ordinary NEP, True uses all-one reference coefficients
-        and initializes fresh training parameters with uniform(-1, 1).
+    use_gpumd_qscaler : None enables GPUMD's fixed descriptor reference for
+        Spin and self-consistent scaling for ordinary NEP. False computes the
+        scaler from the model's actual coefficients. For ordinary NEP, True
+        uses all-one reference coefficients and uniform(-1, 1) initialization
+        for fresh training.
         Fine-tuning keeps the source scaler unless recompute_q_scaler=True.
     run_seed : master RNG seed for this run. None (default) -> a fresh random
         seed each run, so repeated runs differ (independent weight init AND

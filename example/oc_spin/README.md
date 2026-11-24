@@ -25,8 +25,8 @@ primitive 混合构建张量密度。SOC 使用实 CG 耦合；非 SOC 保留空
 
 结构和磁坐标进入同一个元素条件化标量能量 ANN，F、virial、mforce、torque
 都是它的导数。训练从第一个 epoch 起使用全部配置；Stage 2 和响应组是训练
-语义。磁 scaler 为 `1/max(RMS, range, 1)`，不平移。TorchNEP 默认用实际初始
-参数统计，设置 `use_gpumd_qscaler=True` 可改用 GPUMD c516 的固定描述符参考。
+语义。磁 scaler 为 `1/max(RMS, range, 1)`，不平移。TorchNEP 默认使用
+GPUMD c516 的固定描述符参考，设置 `use_gpumd_qscaler=False` 可改用实际初始参数统计。
 该参考采用 c516 的种子和当时 GNU libstdc++ 的正态随机序列，仅用于计算 scaler。
 训练使用 TorchNEP 的参数初始化和优化器。
 
