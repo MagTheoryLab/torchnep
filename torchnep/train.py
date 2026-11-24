@@ -31,6 +31,7 @@ card's memory.
 """
 
 import contextlib
+from copy import deepcopy
 import hashlib
 from itertools import islice
 import math
@@ -1160,6 +1161,53 @@ def validate_resume_data_lineage(saved, current):
             f"saved={saved}, current={current}")
 
 
+def _gpumd_spin_reference_normals(size):
+    """GPUMD c516's fixed MT19937 seed and libstdc++ float normal stream."""
+    rng = np.random.RandomState(12345678)
+    values = np.empty(size, dtype=np.float32)
+    offset = 0
+    while offset < size:
+        pairs = rng.randint(0, 2**32, ((size - offset + 1) // 2, 2), dtype=np.uint32)
+        uniform = pairs.astype(np.float32) * np.float32(2**-32)
+        pairs = 2 * np.minimum(uniform, np.float32(1 - 2**-24)) - 1
+        radius2 = pairs[:, 0] ** 2 + pairs[:, 1] ** 2
+        accepted = (radius2 > 0) & (radius2 <= 1)
+        radius2 = radius2[accepted]
+        scale = np.sqrt(-2 * np.log(radius2) / radius2)
+        samples = (pairs[accepted, ::-1] * scale[:, None]).ravel()[:size - offset]
+        values[offset:offset + samples.size] = samples
+        offset += samples.size
+    return values
+
+
+@torch.no_grad()
+def _q_scaler_reference(model, gpumd_init):
+    c2, c3, spin = model.c_param_2, model.c_param_3, model.spin_descriptor
+    if not gpumd_init:
+        return c2, c3, spin
+    if spin is None:
+        return torch.ones_like(c2), torch.ones_like(c3) if c3 is not None else None, None
+
+    reference = deepcopy(spin)
+    projections = (reference.radial_mix, reference.weights, reference.center_mix)
+    # GPUMD draws the ANN weights first, then visits structural coefficients channel/basis/pair.
+    offset = model.num_types * model.num_neurons * (model.dim + 1)
+    size = offset + c2.numel() + c3.numel() + sum(p.numel() for p in projections)
+    draws = _gpumd_spin_reference_normals(size)[offset:]
+    coefficients = []
+    for param in (c2, c3):
+        channels, basis = param.shape[-2:]
+        values = 0.01 * draws[:param.numel()].reshape(channels, basis, -1)
+        values[np.arange(channels), np.arange(channels) % basis, :] += 1
+        coefficients.append(torch.from_numpy(values.transpose(2, 0, 1).reshape(param.shape)).to(param))
+        draws = draws[param.numel():]
+    for param, scale in zip(projections, (1.0 / np.sqrt(np.float32(c3.shape[-2])), 0.2, 0.2)):
+        values = draws[:param.numel()].reshape(param.shape) * np.float32(scale)
+        param.copy_(torch.from_numpy(values))
+        draws = draws[param.numel():]
+    return coefficients[0], coefficients[1], reference
+
+
 @torch.no_grad()
 def compute_q_scaler(model, data_store, batch_size=1000, backend="loop",
                      gpumd_init=False, return_rms=False):
@@ -1176,9 +1224,8 @@ def compute_q_scaler(model, data_store, batch_size=1000, backend="loop",
     same as what training will see.
 
     ``gpumd_init`` selects how the descriptor coefficients are set for this
-    pass. False (default): the model's actual (init) coefficients — q_scaler is
-    self-consistent with the init. True: all coefficients forced to 1.0,
-    exactly matching GPUMD's generation-0 q_scaler (``initial_para``).
+    pass. False uses the model's actual coefficients. True uses GPUMD's
+    all-one reference for ordinary NEP or its fixed descriptor reference for Spin.
     """
     model.eval()
     dev = next(model.parameters()).device
@@ -1191,12 +1238,7 @@ def compute_q_scaler(model, data_store, batch_size=1000, backend="loop",
     )
     q_count = 0
 
-    if gpumd_init:
-        c2 = torch.ones_like(model.c_param_2)
-        c3 = (torch.ones_like(model.c_param_3)
-              if model.c_param_3 is not None else None)
-    else:
-        c2, c3 = model.c_param_2, model.c_param_3
+    c2, c3, spin_descriptor = _q_scaler_reference(model, gpumd_init)
 
     for start in range(0, data_store.n, batch_size):
         end = min(start + batch_size, data_store.n)
@@ -1218,12 +1260,12 @@ def compute_q_scaler(model, data_store, batch_size=1000, backend="loop",
             has_q_233=model.has_q_233,
             has_q_134=model.has_q_134,
         )
-        if model.spin_descriptor is not None:
+        if spin_descriptor is not None:
             rij_spin = model._spin_descriptor_coordinates(
                 batch["rij_spin"], batch["pair_i_spin"],
                 batch["pair_j_spin"], batch["atom_types"],
             )
-            q_spin = model.spin_descriptor(
+            q_spin = spin_descriptor(
                 rij_spin, batch["pair_i_spin"],
                 batch["pair_j_spin"], batch["spins"], batch["N"],
                 batch["atom_types"], c3, model.spin_dof_type_active,
@@ -2009,18 +2051,11 @@ def train_nep(
     energy_key : name of the comment-line tag read as the reference energy
         (default ``"energy"``). Set to ``"atomization_energy"`` to train
         against atomization energies instead of totals.
-    use_gpumd_qscaler : Default False — torch's default init with the
-        self-consistent q_scaler (computed from the model's actual init
-        coefficients). On a 600-epoch 4-seed PdCuNiP benchmark this
-        converges to clearly better minima than the GPUMD-style start
-        (~12% lower E/V RMSE, ~3% lower F, train and validation alike).
-        True reproduces GPUMD's initialization instead: every parameter
-        re-initialised uniform(-1, 1) (SNES mu init) and the q_scaler
-        computed with all coefficients = 1.0 (GPUMD's generation-0
-        ``initial_para``) — useful for GPUMD-comparison runs. Either way
-        the saved nep.txt is fully GPUMD-compatible (the scaler is stored
-        in the file). Only applies to fresh training (ignored under
-        finetune_from).
+    use_gpumd_qscaler : Default False uses the model's actual coefficients
+        to compute the scaler. True uses GPUMD's fixed descriptor reference
+        for Spin. For ordinary NEP, True uses all-one reference coefficients
+        and initializes fresh training parameters with uniform(-1, 1).
+        Fine-tuning keeps the source scaler unless recompute_q_scaler=True.
     run_seed : master RNG seed for this run. None (default) -> a fresh random
         seed each run, so repeated runs differ (independent weight init AND
         per-epoch batch shuffle) — the stochastic-testing behaviour. Pass an
@@ -2372,7 +2407,7 @@ def train_nep(
     # NN at torch's small-variance init, whose shallow binding landscape does not
     # match the one GPUMD's models inherit from their large init. Skipped under
     # finetune_from, where the loaded trained parameters must be kept.
-    if use_gpumd_qscaler and finetune_from is None:
+    if use_gpumd_qscaler and not model.spin_mode and finetune_from is None:
         gpumd_init_parameters(model)
         _log("  use_gpumd_qscaler: descriptor coeffs + NN weights re-init "
              "uniform(-1,1), q_scaler will use c=1 (GPUMD-consistent)")
@@ -2486,6 +2521,8 @@ def train_nep(
             _log("  q_scaler: RECOMPUTED from the new dataset "
                  "(recompute_q_scaler=True) — the loaded weights will "
                  "see rescaled descriptors and must re-adapt")
+        if use_gpumd_qscaler and model.spin_mode:
+            _log("  use_gpumd_qscaler: using the GPUMD c516 Spin reference")
         t0 = time.time()
         # The q-scaler pass uses the training batch size so its transient
         # GPU footprint stays batch-bound (min/max over the dataset is

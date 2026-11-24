@@ -22,7 +22,10 @@ import pytest
 import torch
 
 from torchnep import train_nep
+from torchnep.data import parse_nep_in
+from torchnep.model import NEPModel
 from torchnep.nep import NEPCalculator
+from torchnep.train import _q_scaler_reference
 
 
 def _write_case(tmp_path):
@@ -167,7 +170,32 @@ def _assert_outputs(output):
     assert "generator_curve" in header
 
 
-def test_single_device_oc_training_smoke(tmp_path):
+def test_gpumd_spin_scaler_reference_matches_c516(tmp_path):
+    config = tmp_path / "nep.in"
+    config.write_text(
+        "type 2 Fe Ni\ncutoff 4 4\nn_max 2 1\nbasis_size 1 2\nl_max 2 0 0\nneuron 3\n"
+        "model nep_spin\nspin_version 1\nspin_compress 2\nspin_l_max 1\nspin_order 2\nspin_soc 1\n"
+    )
+    model = NEPModel(parse_nep_in(config))
+    before = {name: value.clone() for name, value in model.state_dict().items()}
+    c2, c3, spin = _q_scaler_reference(model, True)
+    params = (c2, c3, spin.radial_mix, spin.weights, spin.center_mix)
+    # Sample c516 fd35802 initialize_search (seed 12345678, GNU libstdc++).
+    expected = torch.tensor([
+        [0.9810794592, 1.0004912615, -0.0081331665],
+        [1.0077806711, 0.9894191027, 0.0104186954],
+        [0.6490154862, -0.4487400949, 0.8753479719],
+        [-0.2184353322, 0.0283563081, 0.2282905430],
+        [-0.3042630851, 0.2095742077, 0.1975956559],
+    ], dtype=c2.dtype)
+    sampled = torch.stack([p.flatten()[[0, p.numel() // 2, -1]] for p in params])
+    torch.testing.assert_close(sampled, expected, rtol=4e-7, atol=2e-7)
+    for name, value in model.state_dict().items():
+        assert torch.equal(value, before[name]), name
+
+
+@pytest.mark.parametrize("use_gpumd_qscaler", [False, True])
+def test_single_device_oc_training_smoke(tmp_path, use_gpumd_qscaler):
     config, xyz, valid = _write_case(tmp_path)
     output = tmp_path / "single"
     train_nep(
@@ -181,6 +209,7 @@ def test_single_device_oc_training_smoke(tmp_path):
         prediction_interval=0,
         run_seed=1,
         valid_file=str(valid),
+        use_gpumd_qscaler=use_gpumd_qscaler,
     )
     _assert_outputs(output)
     log = (output / "output.log").read_text()
@@ -190,6 +219,7 @@ def test_single_device_oc_training_smoke(tmp_path):
     from torchnep.response_training import GENERATOR_CURVE_SCHEMA
     assert GENERATOR_CURVE_SCHEMA in log
     assert "use_gpumd_qscaler: descriptor coeffs" not in log
+    assert ("using the GPUMD c516 Spin reference" in log) == use_gpumd_qscaler
 
 
 def test_two_rank_oc_training_smoke(tmp_path):
@@ -274,8 +304,8 @@ def test_spin_wall_checkpoint_resume(tmp_path):
 
 
 @pytest.mark.parametrize("streamed", [False, True])
-@pytest.mark.parametrize("auto_wall", [False, True])
-def test_two_rank_spin_q_scaler_excludes_padding(tmp_path, streamed, auto_wall):
+@pytest.mark.parametrize("auto_wall,use_gpumd_qscaler", [(False, False), (True, False), (True, True)])
+def test_two_rank_spin_q_scaler_excludes_padding(tmp_path, streamed, auto_wall, use_gpumd_qscaler):
     """The DDP-only duplicate frame must not change spin RMS scaling."""
     if os.environ.get("TORCHNEP_TEST_DDP") != "1":
         pytest.skip("DDP test is local-only (set TORCHNEP_TEST_DDP=1)")
@@ -307,6 +337,7 @@ def test_two_rank_spin_q_scaler_excludes_padding(tmp_path, streamed, auto_wall):
         str(config), str(xyz), output_dir=str(single), device="cpu",
         precision="float64", restart=False, prediction_interval=0,
         run_seed=7, slim_types=True, valid_file=valid_file,
+        use_gpumd_qscaler=use_gpumd_qscaler,
     )
 
     sharded = tmp_path / "sharded-spin"
@@ -317,7 +348,8 @@ def test_two_rank_spin_q_scaler_excludes_padding(tmp_path, streamed, auto_wall):
         "train_nep_sharded(\n"
         "    sys.argv[1], sys.argv[2], output_dir=sys.argv[3],\n"
         "    precision='float64', restart=False, prediction_interval=0,\n"
-        "    run_seed=7, slim_types=True, valid_file=sys.argv[4] or None,\n"
+        "    run_seed=int(sys.argv[5]), slim_types=True, valid_file=sys.argv[4] or None,\n"
+        "    use_gpumd_qscaler=sys.argv[6] == 'True',\n"
         ")\n"
     )
     env = os.environ.copy()
@@ -337,7 +369,7 @@ def test_two_rank_spin_q_scaler_excludes_padding(tmp_path, streamed, auto_wall):
             "--nnodes=1", "--node_rank=0", "--nproc_per_node=2",
             "--master_addr=127.0.0.1", f"--master_port={master_port}",
             str(driver), str(config), str(xyz), str(sharded),
-            valid_file or "",
+            valid_file or "", "8" if use_gpumd_qscaler else "7", str(use_gpumd_qscaler),
         ],
         cwd=tmp_path, env=env, text=True, stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT, timeout=120,

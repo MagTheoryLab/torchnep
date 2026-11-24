@@ -170,6 +170,7 @@ from .virial import virial_for_loss, virial_for_stress
 from .train import (
     _BANNER, _AUTHOR,
     _backend_info, StreamDataStore, iter_collated,
+    _q_scaler_reference,
     format_config_summary, resolve_training_spin_walls,
     preprocess_structures, compute_max_neighbors,
     fit_energy_baseline_frames, align_finetune_energy_reference,
@@ -202,9 +203,7 @@ def _compute_q_scaler_sharded(model, data_store, batch_size=1000,
     Uses cached basis from data_store (no Chebyshev recompute). batch_size
     here is q-scaler-only (independent from training batch), default 1000.
 
-    ``gpumd_init`` mirrors train.compute_q_scaler: False (default) uses the
-    model's actual init coefficients (self-consistent); True forces all
-    coefficients to 1.0, matching GPUMD's generation-0 q_scaler.
+    ``gpumd_init`` selects the same descriptor reference as train.compute_q_scaler.
 
     ``local_real_flags`` excludes the duplicate frames used only to equalize
     DDP step counts.  Min/max are duplicate-invariant, but the magnetic RMS is
@@ -227,12 +226,7 @@ def _compute_q_scaler_sharded(model, data_store, batch_size=1000,
             "local_real_flags must contain one value per local frame"
         )
 
-    if gpumd_init:
-        c2 = torch.ones_like(model.c_param_2)
-        c3 = (torch.ones_like(model.c_param_3)
-              if model.c_param_3 is not None else None)
-    else:
-        c2, c3 = model.c_param_2, model.c_param_3
+    c2, c3, spin_descriptor = _q_scaler_reference(model, gpumd_init)
 
     for start in range(0, data_store.n, batch_size):
         end = min(start + batch_size, data_store.n)
@@ -254,8 +248,8 @@ def _compute_q_scaler_sharded(model, data_store, batch_size=1000,
             has_q_123=model.has_q_123, has_q_233=model.has_q_233,
             has_q_134=model.has_q_134,
         )
-        if model.spin_descriptor is not None:
-            q_spin = model.spin_descriptor(
+        if spin_descriptor is not None:
+            q_spin = spin_descriptor(
                 model._spin_descriptor_coordinates(
                     batch["rij_spin"], batch["pair_i_spin"],
                     batch["pair_j_spin"], batch["atom_types"],
@@ -1014,7 +1008,7 @@ def train_nep_sharded(
     # (descriptor coeffs and NN weights) plus the c=1 q_scaler.
     # Re-init on rank 0 then broadcast so every replica starts identical;
     # skipped under finetune_from (keep the loaded parameters).
-    if use_gpumd_qscaler and finetune_from is None:
+    if use_gpumd_qscaler and not model.spin_mode and finetune_from is None:
         with torch.no_grad():
             if rank == 0:
                 gpumd_init_parameters(model)
@@ -1135,6 +1129,8 @@ def train_nep_sharded(
             _log("  q_scaler: RECOMPUTED from the new dataset "
                  "(recompute_q_scaler=True) — the loaded weights will "
                  "see rescaled descriptors and must re-adapt")
+        if use_gpumd_qscaler and model.spin_mode:
+            _log("  use_gpumd_qscaler: using the GPUMD c516 Spin reference")
         # q_scaler: local shard -> all_reduce. The pass uses the training
         # batch size so its transient GPU footprint stays batch-bound
         # (min/max is chunking-invariant — result unchanged).

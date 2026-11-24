@@ -262,8 +262,6 @@ def slim_type_config(config, keep):
 
 
 def resolve_gpumd_qscaler(spin_mode, requested):
-    if spin_mode and requested:
-        raise ValueError("nep_spin requires self-consistent scaling; use_gpumd_qscaler=True is unsupported")
     return not spin_mode if requested is None else bool(requested)
 
 
