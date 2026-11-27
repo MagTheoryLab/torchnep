@@ -27,6 +27,16 @@ from torchnep.model import NEPModel
 from torchnep.nep import NEPCalculator
 
 
+@pytest.mark.parametrize("setting", ["", "2", "0 1", "0\nuse_gpumd_qscaler 1"])
+def test_reject_invalid_gpumd_qscaler_input(tmp_path, setting):
+    from torchnep.data import parse_nep_in
+
+    path = tmp_path / "nep.in"
+    path.write_text(f"type 1 Fe\nuse_gpumd_qscaler {setting}\n")
+    with pytest.raises(ValueError, match="use_gpumd_qscaler"):
+        parse_nep_in(path)
+
+
 def _minimal_config(l_max_list):
     return {
         "num_types": 1, "type_names": ["X"],

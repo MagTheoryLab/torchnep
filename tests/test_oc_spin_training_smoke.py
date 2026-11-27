@@ -194,11 +194,17 @@ def test_gpumd_spin_scaler_reference_matches_c516(tmp_path):
         assert torch.equal(value, before[name]), name
 
 
-@pytest.mark.parametrize("use_default_scaler", [False, True])
-def test_single_device_oc_training_smoke(tmp_path, use_default_scaler):
+@pytest.mark.parametrize("input_scaler, api_scaler, expected_gpumd", [
+    (None, None, True),
+    (0, None, False),
+    (0, True, True),
+])
+def test_single_device_oc_training_smoke(tmp_path, input_scaler, api_scaler, expected_gpumd):
     config, xyz, valid = _write_case(tmp_path)
     output = tmp_path / "single"
-    scaler_options = {} if use_default_scaler else {"use_gpumd_qscaler": False}
+    if input_scaler is not None:
+        with config.open("a") as stream:
+            stream.write(f"\nuse_gpumd_qscaler {input_scaler}\n")
     train_nep(
         str(config),
         str(xyz),
@@ -210,7 +216,7 @@ def test_single_device_oc_training_smoke(tmp_path, use_default_scaler):
         prediction_interval=0,
         run_seed=1,
         valid_file=str(valid),
-        **scaler_options,
+        use_gpumd_qscaler=api_scaler,
     )
     _assert_outputs(output)
     log = (output / "output.log").read_text()
@@ -220,7 +226,7 @@ def test_single_device_oc_training_smoke(tmp_path, use_default_scaler):
     from torchnep.response_training import GENERATOR_CURVE_SCHEMA
     assert GENERATOR_CURVE_SCHEMA in log
     assert "use_gpumd_qscaler: descriptor coeffs" not in log
-    assert ("using the GPUMD c516 Spin reference" in log) == use_default_scaler
+    assert ("using the GPUMD c516 Spin reference" in log) == expected_gpumd
 
 
 def test_two_rank_oc_training_smoke(tmp_path):
@@ -333,7 +339,7 @@ def test_two_rank_spin_q_scaler_excludes_padding(tmp_path, streamed, auto_wall, 
         text += "spin_wall 0 0 0 0  .5 1 .95 2  0 0 0 0\n"
         valid_file = None
         high, low = [.95], [.5]
-    config.write_text(text)
+    config.write_text(text + f"use_gpumd_qscaler {int(use_gpumd_qscaler)}\n")
     single = tmp_path / "single-spin"
     train_nep(
         str(config), str(xyz), output_dir=str(single), device="cpu",
@@ -351,7 +357,6 @@ def test_two_rank_spin_q_scaler_excludes_padding(tmp_path, streamed, auto_wall, 
         "    sys.argv[1], sys.argv[2], output_dir=sys.argv[3],\n"
         "    precision='float64', restart=False, prediction_interval=0,\n"
         "    run_seed=int(sys.argv[5]), slim_types=True, valid_file=sys.argv[4] or None,\n"
-        "    use_gpumd_qscaler=sys.argv[6] == 'True',\n"
         ")\n"
     )
     env = os.environ.copy()
@@ -371,13 +376,14 @@ def test_two_rank_spin_q_scaler_excludes_padding(tmp_path, streamed, auto_wall, 
             "--nnodes=1", "--node_rank=0", "--nproc_per_node=2",
             "--master_addr=127.0.0.1", f"--master_port={master_port}",
             str(driver), str(config), str(xyz), str(sharded),
-            valid_file or "", "8" if use_gpumd_qscaler else "7", str(use_gpumd_qscaler),
+            valid_file or "", "8" if use_gpumd_qscaler else "7",
         ],
         cwd=tmp_path, env=env, text=True, stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT, timeout=120,
     )
     assert completed.returncode == 0, completed.stdout
     assert ("streamed shard loading" in completed.stdout) == streamed
+    assert ("using the GPUMD c516 Spin reference" in completed.stdout) == use_gpumd_qscaler
 
     calc_single = NEPCalculator(single / "nep_final.txt", dtype=torch.float64)
     calc_sharded = NEPCalculator(sharded / "nep_final.txt", dtype=torch.float64)

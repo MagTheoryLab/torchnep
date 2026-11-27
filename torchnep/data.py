@@ -517,6 +517,10 @@ def parse_nep_in(filename: str) -> Dict:
                 if len(parts) > 3:
                     params["save_count"] = int(parts[3])
             # --- torchnep training parameters ---
+            elif key == "use_gpumd_qscaler":
+                if key in params or len(parts) != 2 or parts[1] not in ("0", "1"):
+                    raise ValueError("use_gpumd_qscaler requires a single 0 or 1")
+                params[key] = parts[1] == "1"
             elif key == "epoch":
                 params["num_epochs"] = int(parts[1])
             elif key == "lr":

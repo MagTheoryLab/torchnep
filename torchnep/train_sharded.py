@@ -491,6 +491,8 @@ def train_nep_sharded(
     orig_config = parse_nep_in(config_file)
     if orig_config.get("response_refine", False):
         raise ValueError("response_refine is single-device L-BFGS; use train_nep, not DDP")
+    if use_gpumd_qscaler is None:
+        use_gpumd_qscaler = orig_config.get("use_gpumd_qscaler")
     use_gpumd_qscaler = resolve_gpumd_qscaler(
         orig_config.get("spin_mode", 0), use_gpumd_qscaler
     )
@@ -1132,6 +1134,8 @@ def train_nep_sharded(
                  "see rescaled descriptors and must re-adapt")
         if use_gpumd_qscaler and model.spin_mode:
             _log("  use_gpumd_qscaler: using the GPUMD c516 Spin reference")
+        elif model.spin_mode:
+            _log("  use_gpumd_qscaler: disabled; using the model's descriptor coefficients")
         # q_scaler: local shard -> all_reduce. The pass uses the training
         # batch size so its transient GPU footprint stays batch-bound
         # (min/max is chunking-invariant — result unchanged).

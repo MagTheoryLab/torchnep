@@ -2051,7 +2051,8 @@ def train_nep(
     energy_key : name of the comment-line tag read as the reference energy
         (default ``"energy"``). Set to ``"atomization_energy"`` to train
         against atomization energies instead of totals.
-    use_gpumd_qscaler : None enables GPUMD's fixed descriptor reference for
+    use_gpumd_qscaler : When None, use the nep.in setting if present. Otherwise,
+        enable GPUMD's fixed descriptor reference for
         Spin and self-consistent scaling for ordinary NEP. False computes the
         scaler from the model's actual coefficients. For ordinary NEP, True
         uses all-one reference coefficients and uniform(-1, 1) initialization
@@ -2120,6 +2121,8 @@ def train_nep(
 
     # ---- Config (all hyperparameters from nep.in) -----------------------
     orig_config = parse_nep_in(config_file)
+    if use_gpumd_qscaler is None:
+        use_gpumd_qscaler = orig_config.get("use_gpumd_qscaler")
     use_gpumd_qscaler = resolve_gpumd_qscaler(
         orig_config.get("spin_mode", 0), use_gpumd_qscaler
     )
@@ -2524,6 +2527,8 @@ def train_nep(
                  "see rescaled descriptors and must re-adapt")
         if use_gpumd_qscaler and model.spin_mode:
             _log("  use_gpumd_qscaler: using the GPUMD c516 Spin reference")
+        elif model.spin_mode:
+            _log("  use_gpumd_qscaler: disabled; using the model's descriptor coefficients")
         t0 = time.time()
         # The q-scaler pass uses the training batch size so its transient
         # GPU footprint stays batch-bound (min/max over the dataset is
