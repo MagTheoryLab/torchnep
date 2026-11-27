@@ -25,7 +25,6 @@ import torch
 from .contrast import select_contrasts, contrast_residual, _huber_residual
 
 
-GENERATOR_CURVE_WEIGHT = 0.1
 GENERATOR_CURVE_HUBER_DELTA = 1.0
 GENERATOR_CURVE_MEAN_WEIGHT = 0.25
 GENERATOR_CURVE_SCALE_FLOOR = 1.0e-6
@@ -271,8 +270,46 @@ def configure_response_store(store, config):
         store.response_energy_scale = config.get("spin_response_energy_scale", 1e-6)
 
 
-def response_residual(result, batch, target="mforce",
-                      generator_scale=None, energy_scale=1e-6):
+def check_response_training(config, response_frames, valid_response_frames,
+                            has_validation, log):
+    if not response_frames:
+        return False
+    if not config["stage2"]:
+        raise ValueError("Response training requires stage2=1")
+    if has_validation and not valid_response_frames:
+        raise ValueError(
+            "Provide disjoint validation response groups to select nep_best "
+            "on the response objective")
+    target = config["spin_response_target"]
+    log(f"  response target: {target}")
+    if target in ("energy", "both"):
+        log(f"  energy scale: {config['spin_response_energy_scale']:g} eV/atom")
+    if target in ("mforce", "both"):
+        log(f"  magnetic-force generator: {GENERATOR_CURVE_SCHEMA}")
+    log(f"  response data: {len(response_frames)} training frames"
+        + (f", {len(valid_response_frames)} validation frames" if has_validation else ""))
+    return True
+
+
+def response_checkpoint_fields(config, enabled, weight):
+    # Exact comparison on resume preserves the scheduler and best-loss state.
+    fields = {
+        "generator_curve_schema": GENERATOR_CURVE_SCHEMA if enabled else None,
+        "generator_curve_weight": weight if enabled else 0.0,
+        "generator_curve_huber_delta": GENERATOR_CURVE_HUBER_DELTA if enabled else 0.0,
+        "generator_curve_mean_weight": GENERATOR_CURVE_MEAN_WEIGHT if enabled else 0.0,
+        "generator_curve_scale_floor": GENERATOR_CURVE_SCALE_FLOOR if enabled else 0.0,
+        "generator_curve_normalization_policy": "group_target_rms" if enabled else None,
+    }
+    if enabled and config["spin_response_target"] != "mforce":
+        fields["response_target"] = config["spin_response_target"]
+        fields["response_energy_scale"] = config["spin_response_energy_scale"]
+    if config["spin_mode"]:
+        fields["generator_curve_step_balance"] = "exact-per-epoch" if enabled else None
+    return fields
+
+
+def response_residual(result, batch, target="mforce", *, energy_scale=1e-6):
     """Residual with squared norm exactly equal to the response objective.
 
     Energy uses centered per-atom errors divided by an explicit eV/atom scale.
@@ -308,8 +345,7 @@ def response_residual(result, batch, target="mforce",
     return torch.cat(parts)
 
 
-def response_from_store(model, batch, store, backend, create_graph=True,
-                        generator_scale=None):
+def response_from_store(model, batch, store, backend, create_graph=True):
     batch = dict(batch)
     target = getattr(store, "response_target", "mforce")
     kinds = {s[1] for s, _ in batch["contrasts"]} if target == "contrast" else set()
@@ -319,9 +355,31 @@ def response_from_store(model, batch, store, backend, create_graph=True,
         batch, need_forces="force" in kinds, need_virial="pressure" in kinds, backend=backend,
         create_graph=create_graph)
     return response_residual(
-        result, batch, getattr(store, "response_target", "mforce"),
-        store.generator_curve_scale if generator_scale is None else generator_scale,
-        getattr(store, "response_energy_scale", 1e-6))
+        result, batch, target,
+        energy_scale=getattr(store, "response_energy_scale", 1e-6))
+
+
+def evaluate_response_loss(response_store, batch_size, raw_model, backend):
+    """Evaluate the configured response objective at fixed weights."""
+    if response_store is None:
+        return None
+    was_training = raw_model.training
+    raw_model.eval()
+    weighted_sum = 0.0
+    try:
+        with torch.no_grad():
+            batches = normalized_group_batches(
+                response_store.response_group_ids, batch_size, seed=0)
+            for indices, batch_weight in batches:
+                batch = response_store.collate(indices)
+                value = response_from_store(
+                    raw_model, batch, response_store, backend,
+                    create_graph=False).square().sum()
+                weighted_sum += value.item() * batch_weight
+    finally:
+        if was_training:
+            raw_model.train()
+    return weighted_sum
 
 
 def complete_group_batches(
@@ -396,7 +454,7 @@ def balanced_group_step_batches(
 
     if num_steps < num_groups:
         # Partition one full shuffled group pass over the available steps.
-        # generator_curve_loss averages the groups within a combined batch,
+        # The response loss averages the groups within a combined batch,
         # hence h * num_steps / num_groups gives every group coefficient
         # num_steps / num_groups exactly.
         quotient, remainder = divmod(num_groups, num_steps)
@@ -431,101 +489,3 @@ def _frame_generator(
     value = atomic.new_zeros(num_structures)
     value.scatter_add_(0, struct_idx, atomic)
     return value
-
-
-def group_balanced_generator_rms(
-    values: torch.Tensor, group_ids
-) -> torch.Tensor:
-    """RMS with one equal contribution from every complete response group."""
-    groups = torch.as_tensor(
-        group_ids, dtype=torch.long, device=values.device
-    ).reshape(-1)
-    if groups.numel() != values.numel():
-        raise ValueError("group_ids must contain one value per generator value")
-    powers = [
-        values[groups == group].square().mean()
-        for group in torch.unique(groups, sorted=True)
-    ]
-    if not powers:
-        return values.new_zeros(())
-    return torch.stack(powers).mean().sqrt()
-
-
-def generator_curve_loss(
-    predicted_mforces: torch.Tensor,
-    target_mforces: torch.Tensor,
-    spin_tangent: torch.Tensor,
-    struct_idx: torch.Tensor,
-    group_ids: torch.Tensor,
-    coordinates: torch.Tensor,
-    num_structures: int,
-    huber_delta: float = GENERATOR_CURVE_HUBER_DELTA,
-    mean_weight: float = GENERATOR_CURVE_MEAN_WEIGHT,
-    normalization_scale=None,
-) -> torch.Tensor:
-    """Robust, group-balanced loss on magnetic-force generator curves.
-
-    The target and prediction are centered independently within each group,
-    isolating the angular shape. A separate group-mean term preserves the
-    constant response component without naming or exposing a D-like output.
-    Every group contributes equally, regardless of scan length or whether its
-    physical shape is sine-like, cosine-like, or contains higher harmonics.
-    Each complete group uses its own uncentered target RMS for both terms.
-    ``normalization_scale`` is retained for call compatibility but no longer
-    overrides group-local scaling (v5); complete groups must stay together.
-    ``coordinates`` remains part of the stable call seam, but target values are
-    never regressed against it to manufacture training weights.
-    """
-    prediction = _frame_generator(
-        predicted_mforces, spin_tangent, struct_idx, num_structures
-    )
-    target = _frame_generator(
-        target_mforces, spin_tangent, struct_idx, num_structures
-    )
-    if group_ids.numel() != prediction.numel():
-        raise ValueError(
-            "response_group_ids must contain one value per structure")
-    if coordinates.numel() != prediction.numel():
-        raise ValueError(
-            "response_coordinates must contain one value per structure")
-
-    shape_losses = []
-    mean_losses = []
-    delta = target.new_tensor(float(huber_delta))
-    absolute_floor = target.new_tensor(GENERATOR_CURVE_SCALE_FLOOR)
-    for group in torch.unique(group_ids, sorted=True):
-        mask = group_ids == group
-        y = target[mask]
-        global_scale = y.detach().square().mean().sqrt().clamp_min(absolute_floor)
-        yp = prediction[mask]
-        y_mean = y.mean()
-        yp_mean = yp.mean()
-        yc = y - y_mean
-        ypc = yp - yp_mean
-
-        # The group-local total-generator RMS is neutral to phase/harmonic content
-        # and, unlike a group-mean scale, stays finite for physically important
-        # zero-mean scans.  The absolute floor defines the all-zero-label case.
-        shape_residual = (ypc - yc) / global_scale
-        shape_absolute = shape_residual.abs()
-        shape_losses.append(torch.where(
-            shape_absolute <= delta,
-            0.5 * shape_residual.square(),
-            delta * (shape_absolute - 0.5 * delta),
-        ).mean())
-
-        if mean_weight > 0:
-            mean_residual = (yp_mean - y_mean) / global_scale
-            mean_absolute = mean_residual.abs()
-            mean_losses.append(torch.where(
-                mean_absolute <= delta,
-                0.5 * mean_residual.square(),
-                delta * (mean_absolute - 0.5 * delta),
-            ))
-
-    if not shape_losses:
-        return prediction.sum() * 0.0
-    shape_loss = torch.stack(shape_losses).mean()
-    if mean_weight <= 0:
-        return shape_loss
-    return shape_loss + float(mean_weight) * torch.stack(mean_losses).mean()

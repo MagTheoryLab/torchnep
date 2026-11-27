@@ -18,7 +18,8 @@ from .data import parse_nep_in, read_xyz
 from .model import NEPModel
 from .spin_schema import read_nep_model, resolve_spin_walls
 from .response_training import (GENERATOR_CURVE_SCHEMA, configure_response_store,
-                                response_residual, response_from_store)
+                                evaluate_response_loss, response_residual,
+                                response_from_store)
 
 
 @contextmanager
@@ -188,7 +189,7 @@ def refine_response(config_file, data_file, model_file, *, output_dir,
     Publish nep_final.txt only after full E/F/MF/torque and response gates pass.
     """
     from .train import (StreamDataStore, preprocess_structures, load_response_dataset,
-                        compute_max_neighbors, evaluate_generator_curves)
+                        compute_max_neighbors)
     started = time.perf_counter()
     cfg = parse_nep_in(config_file)
     if int(os.environ.get("WORLD_SIZE", "1")) != 1:
@@ -287,7 +288,7 @@ def refine_response(config_file, data_file, model_file, *, output_dir,
             return response_from_store(model, rb, rs, "loop").square().sum()
         return response_residual(rc.predict(), rb, target, energy_scale=scale).square().sum()
     initial_response = float(response_loss().detach())
-    initial_valid_response = evaluate_generator_curves(vrs, cfg["eval_batch_size"], model, "loop")
+    initial_valid_response = evaluate_response_loss(vrs, cfg["eval_batch_size"], model, "loop")
     steps = cfg.get("response_refine_steps", 2000)
     opt = torch.optim.LBFGS(params, lr=1, max_iter=steps, max_eval=steps*7//4,
                            history_size=50, line_search_fn="strong_wolfe",
@@ -331,7 +332,7 @@ def refine_response(config_file, data_file, model_file, *, output_dir,
     retention_ok = all(final[k] <= baseline[k]*1.01+1e-12 for k in baseline)
     if vs:
         retention_ok &= all(valid_final[k] <= valid_base[k]*1.01+1e-12 for k in valid_base)
-    final_valid_response = evaluate_generator_curves(vrs, cfg["eval_batch_size"], model, "loop")
+    final_valid_response = evaluate_response_loss(vrs, cfg["eval_batch_size"], model, "loop")
     valid_response_ok = (vrs is None or final_valid_response <= min(initial_valid_response, 1.))
     accepted = retention_ok and final_response <= min(initial_response, 1.) and valid_response_ok
     def digest(path):

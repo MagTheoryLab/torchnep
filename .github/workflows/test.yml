@@ -2,9 +2,9 @@ name: tests
 
 on:
   push:
-    branches: [master]
+    branches: [master, spin]
   pull_request:
-    branches: [master]
+    branches: [master, spin]
   workflow_dispatch:
 
 concurrency:
@@ -37,3 +37,12 @@ jobs:
 
       - name: Run tests
         run: pytest -q
+
+      - name: Run two-rank spin regressions
+        env:
+          TORCHNEP_TEST_DDP: "1"
+          PET_LOCAL_ADDR: "127.0.0.1"
+          OMP_NUM_THREADS: "1"
+        run: >-
+          pytest -q tests/test_oc_spin_training_smoke.py tests/test_response_targets.py
+          -k 'two_rank_spin_q_scaler_excludes_padding or test_ddp_response or streamed_ddp_contrast_ratio_validation'

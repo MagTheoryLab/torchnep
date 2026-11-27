@@ -116,7 +116,7 @@ schedule; it does not run automatically after ordinary training. Descriptors,
 scaler, baseline and nonmagnetic element ANNs are fixed; only spin-active
 element ANNs change. The model/head and inference format remain unchanged.
 `joint_rank4 1` is rejected in this mode, not silently ignored. Ordinary
-Adam/rank4 training continues to support all three response targets.
+Adam/rank4 training supports all four response targets.
 
 `train.xyz` supplies full energy retention and full E/F/MF/torque regression.
 Optional `retention.xyz` beside it chooses the F/MF preservation subset with

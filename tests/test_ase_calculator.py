@@ -57,8 +57,9 @@ def test_matches_core_and_gpumd_reference():
     atoms = _atoms_from_frame(fr)
     atoms.calc = NEP(str(ZBL_FIX["nep"]), dtype="float64")
 
-    e = atoms.get_potential_energy()
-    f = atoms.get_forces()
+    with torch.no_grad():
+        e = atoms.get_potential_energy()
+        f = atoms.get_forces()
 
     # vs standalone core
     core = NEPCalculator(str(ZBL_FIX["nep"]), dtype=torch.float64)
@@ -174,7 +175,10 @@ def test_spin_zbl_component_split_sums_to_total(tmp_path):
     atoms.set_array("spins", np.array(
         [[0.0, 0.0, 2.0], [0.2, 0.1, 1.0], [-0.1, 0.3, 1.5]]))
     atoms.calc = NEP(path, dtype="float64")
-    comp = atoms.calc.get_components(atoms)
+    with torch.no_grad():
+        comp = atoms.calc.get_components(atoms)
+        mforces = atoms.calc.get_magnetic_forces(atoms)
+        assert not torch.is_grad_enabled()
 
     assert abs(comp["nep"]["energy"] + comp["zbl"]["energy"]
                - comp["total"]["energy"]) < 1e-12
@@ -184,7 +188,6 @@ def test_spin_zbl_component_split_sums_to_total(tmp_path):
                   - comp["total"]["stress"]).max() < 1e-12
     assert abs(comp["zbl"]["energy"]) > 1e-6
 
-    mforces = atoms.calc.get_magnetic_forces(atoms)
     with pytest.raises(TypeError, match="single spin_wall"):
         NEP(path, spin_wall_high=(1.75, 2.0))
     atoms.calc = NEP(path, spin_wall=(0, 0, 1.75, 2.0))

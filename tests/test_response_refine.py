@@ -73,7 +73,7 @@ def test_cache_inactive_species_magnetic_dof(tmp_path):
                       "\nspin_type Fe\n")
     xyz.write_text(xyz.read_text().replace("Fe 1.4", "O 1.4"))
     cfg = parse_nep_in(str(config))
-    dev = torch.device(os.environ.get("JOINT_TEST_DEVICE", "cuda"))
+    dev = torch.device(os.environ.get("JOINT_TEST_DEVICE", "cpu"))
     store = StreamDataStore(preprocess_structures(read_xyz(str(xyz)),cfg,np.float64),
                             dev,torch.float64,config=cfg)
     model = NEPModel(cfg).to(device=dev,dtype=torch.float64)
@@ -105,7 +105,7 @@ def test_production_refinement_entry(tmp_path, target):
     model.load_weights_from_nep_txt(str(tmp_path/"initial.txt"))
     result = train_nep(str(config),str(xyz),output_dir=str(tmp_path/"out"),
                        finetune_from=str(tmp_path/"initial.txt"),precision="float64",
-                       device=os.environ.get("JOINT_TEST_DEVICE","cuda"),use_compile=False)
+                       device=os.environ.get("JOINT_TEST_DEVICE","cpu"),use_compile=False)
     assert np.isfinite(result["final_response"])
     assert (tmp_path/"out/nep_refined_candidate.txt").exists()
     assert (tmp_path/"out/nep_final.txt").exists() == result["accepted"]

@@ -596,6 +596,7 @@ def parse_nep_in(filename: str) -> Dict:
     params.setdefault("lambda_m", 1.0)
     params.setdefault("lambda_tau", 0.0)
     params.setdefault("lambda_spin_response", 0.0)
+    params.setdefault("use_gpumd_qscaler", False)
     params.setdefault("spin_response_target", "mforce")
     params.setdefault("spin_response_energy_scale", 1.0e-6)
     params.setdefault("joint_rank4", False)

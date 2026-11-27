@@ -7,7 +7,7 @@ import sys
 import pytest
 import torch
 
-from torchnep.response_training import generator_curve_loss, response_residual
+from torchnep.response_training import response_residual
 from torchnep.joint_update import physical_residual
 from torchnep import train_nep
 from test_oc_spin_training_smoke import _write_case
@@ -23,17 +23,21 @@ def test_energy_offset_and_huber_identity():
                  natoms=torch.full((6,), 2), mforces=torch.randn_like(m),
                  spin_tangent=torch.randn_like(m),
                  struct_idx=torch.arange(6).repeat_interleave(2),
-                 response_group_ids=torch.tensor([0, 0, 0, 1, 1, 1]),
-                 response_coordinates=torch.tensor([0., 1., 2., 0., 1., 2.]),
+                 response_group_ids=torch.tensor([0, 0, 1, 1, 1, 1]),
                  num_structures=6)
     result = dict(Etot=e, mforces=m)
     r = response_residual(result, batch, "mforce")
-    legacy = generator_curve_loss(m, batch["mforces"], batch["spin_tangent"],
-                                  batch["struct_idx"], batch["response_group_ids"],
-                                  batch["response_coordinates"], 6)
-    torch.testing.assert_close(r.square().sum(), legacy)
+    pred = (m * batch["spin_tangent"]).reshape(6, -1).sum(dim=1)
+    ref = (batch["mforces"] * batch["spin_tangent"]).reshape(6, -1).sum(dim=1)
+    expected = []
+    for x, y in zip(pred.split([2, 4]), ref.split([2, 4])):
+        scale = y.square().mean().sqrt()
+        shape = torch.nn.functional.huber_loss((x - x.mean()) / scale, (y - y.mean()) / scale)
+        mean = torch.nn.functional.huber_loss(x.mean() / scale, y.mean() / scale)
+        expected.append(shape + 0.25 * mean)
+    torch.testing.assert_close(r.square().sum(), torch.stack(expected).mean())
     energy = response_residual(result, batch, "energy", energy_scale=0.1)
-    result["Etot"] = e + torch.tensor([3., 3., 3., -9., -9., -9.])
+    result["Etot"] = e + torch.tensor([3., 3., -9., -9., -9., -9.])
     torch.testing.assert_close(energy, response_residual(result, batch, "energy", energy_scale=0.1))
     r = response_residual(dict(Etot=batch["energy"], mforces=batch["mforces"]),
                           batch, "both")
@@ -64,7 +68,7 @@ def test_joint_response_trainer(tmp_path, target, monkeypatch):
     monkeypatch.setattr(mod, "optimizer_step", step)
     out = tmp_path / "out"
     train_nep(str(config), str(xyz), output_dir=str(out),
-              device=os.environ.get("JOINT_TEST_DEVICE", "cuda"), precision="float64",
+              device=os.environ.get("JOINT_TEST_DEVICE", "cpu"), precision="float64",
               use_compile=False, restart=False, run_seed=7,
               checkpoint_interval=1, prediction_interval=0)
     assert checked
@@ -89,7 +93,7 @@ def test_energy_groups_and_input_contract(tmp_path):
 @pytest.mark.parametrize("target", ["energy", "both", "contrast"])
 def test_ddp_response(tmp_path, target):
     if os.environ.get("TORCHNEP_TEST_DDP") != "1":
-        pytest.skip("requires two CUDA devices")
+        pytest.skip("set TORCHNEP_TEST_DDP=1 to run two-rank training")
     if target == "contrast":
         from test_response_contrast import write_contrast_case
         config, xyz = write_contrast_case(tmp_path)
@@ -162,9 +166,9 @@ train_nep_sharded(sys.argv[1], sys.argv[2], output_dir=sys.argv[3],
     assert "4 validation frames" in result.stdout
     header, *rows = (out / "loss.out").read_text().splitlines()
     last = dict(zip(header.lstrip("# ").split(), map(float, rows[-1].split())))
-    assert last["generator_curve_test"] == pytest.approx(100, rel=0.01)
+    assert last["response_loss_test"] == pytest.approx(100, rel=0.01)
     # Validation response dominates the ordinary validation terms for this fixture.
-    assert last["loss"] >= 0.1 * last["generator_curve_test"] - 1e-4
+    assert last["loss"] >= 0.1 * last["response_loss_test"] - 1e-4
     ckpt = torch.load(out / "checkpoint.pt", map_location="cpu", weights_only=False)
     assert ckpt["best_valid_loss"] == pytest.approx(last["loss"], rel=1e-6)
     assert "validation_indices_sha256" in ckpt["valid_info"]

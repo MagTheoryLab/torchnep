@@ -9,8 +9,8 @@
 
 Every run uses identical noisy E/MF labels, O3-C2 descriptor, scalar ANN,
 split, seed, and epochs. ``standard`` runs supervise the controlled scans only
-through their ordinary E/MF labels. ``generator`` runs additionally declare
-``spin_tangent`` and activate the Stage-2 generator-curve objective. Explicit
+through their ordinary E/MF labels. ``generator`` runs additionally use the
+Stage-2 generator-curve objective with tangents derived from sampled spins. Explicit
 magnetic-force weights make a global ``lambda_m`` sweep an independent control
 for the targeted generator reweighting.
 """
@@ -27,7 +27,6 @@ from torchnep.nep import NEPCalculator
 from torchnep.response_training import (
     GENERATOR_CURVE_MEAN_WEIGHT,
     GENERATOR_CURVE_SCALE_FLOOR,
-    GENERATOR_CURVE_WEIGHT,
 )
 from torchnep.spin_diagnostics import (
     generator_reweighting_health,
@@ -46,6 +45,7 @@ REFERENCE_POSITIONS = np.array([
 ])
 SCAN_COORDINATES = np.linspace(-0.30, 0.30, 7)
 BLIND_COORDINATES = np.linspace(-0.38, 0.38, 25)
+DEFAULT_GENERATOR_WEIGHT = 0.1
 
 
 def _base(rng):
@@ -163,31 +163,38 @@ def _dataset(seed=20260816):
     return train, valid, blind
 
 
-def _write_xyz(path, frames, with_tangent):
+def _teacher_forces(positions, spins):
+    step = 1e-5
+    forces = np.empty_like(positions)
+    for index in np.ndindex(positions.shape):
+        shift = np.zeros_like(positions)
+        shift[index] = step
+        above = _teacher(positions + shift, spins)[0]
+        below = _teacher(positions - shift, spins)[0]
+        forces[index] = (below - above) / (2 * step)
+    return forces
+
+
+def _write_xyz(path, frames):
     lines = []
     for frame in frames:
         response = ""
-        tangent_schema = ""
         if "group" in frame:
             response = (
                 f" response_group={frame['group']} response_probe=rotation"
                 f" response_coordinate={frame['coordinate']:.12g}")
-            if with_tangent:
-                tangent_schema = ":spin_tangent:R:3"
         lines.extend([
             "4",
             'Lattice="7.2 0 0 0 7.2 0 0 0 7.2"'
             f" energy={frame['energy']:.16e}{response} "
-            "Properties=species:S:1:pos:R:3:spin:R:3:mforce:R:3"
-            f"{tangent_schema}",
+            "Properties=species:S:1:pos:R:3:force:R:3:spin:R:3:mforce:R:3",
         ])
+        forces = _teacher_forces(frame["positions"], frame["spins"])
         for atom in range(4):
             values = [
-                *frame["positions"][atom], *frame["spins"][atom],
+                *frame["positions"][atom], *forces[atom], *frame["spins"][atom],
                 *frame["mforces"][atom],
             ]
-            if tangent_schema:
-                values.extend(frame["tangent"][atom])
             lines.append("Fe " + " ".join(f"{value:.16e}" for value in values))
     path.write_text("\n".join(lines) + "\n")
 
@@ -232,7 +239,7 @@ def _write_config(path, epochs, lambda_m, stage2_lambda_m):
 
 def _recipe(
     variant, lambda_m, stage2_lambda_m,
-    generator_weight=GENERATOR_CURVE_WEIGHT,
+    generator_weight=DEFAULT_GENERATOR_WEIGHT,
 ):
     if variant not in ("standard", "generator"):
         raise ValueError(f"unknown response benchmark variant: {variant}")
@@ -604,7 +611,7 @@ def main():
     parser.add_argument("--lambda-m", type=float, default=0.10)
     parser.add_argument("--stage2-lambda-m", type=float, default=1.0)
     parser.add_argument(
-        "--generator-weight", type=float, default=GENERATOR_CURVE_WEIGHT,
+        "--generator-weight", type=float, default=DEFAULT_GENERATOR_WEIGHT,
         help="Internal benchmark seam; this is not a nep.in parameter.",
     )
     parser.add_argument("--device", default="cuda")
@@ -623,7 +630,6 @@ def main():
         args.variant, args.lambda_m, args.stage2_lambda_m,
         args.generator_weight,
     )
-    with_tangent = recipe["generator_enabled"]
     model_dir = args.output / "model"
     if args.evaluate_only:
         result_path = args.output / "result.json"
@@ -641,11 +647,11 @@ def main():
                 f"missing existing model: {model_dir / 'nep_best.txt'}"
             )
     else:
-        _write_xyz(train_file, train, with_tangent)
-        _write_xyz(valid_file, valid, with_tangent)
-        if with_tangent:
+        _write_xyz(train_file, train)
+        _write_xyz(valid_file, valid)
+        if recipe["generator_enabled"]:
             _write_xyz(train_file.parent / "response.xyz",
-                       [frame for frame in train if "group" in frame], True)
+                       [frame for frame in train if "group" in frame])
         _write_config(
             config_file, args.epochs, args.lambda_m, args.stage2_lambda_m,
         )

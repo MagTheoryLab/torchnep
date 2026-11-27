@@ -159,6 +159,7 @@ class NEPCalculator:
         ].to(rij)
         return rij * (self.spin_cutoff[0] / pair_cutoff).unsqueeze(-1)
 
+    @torch.enable_grad()
     def compute(
         self,
         species: list,

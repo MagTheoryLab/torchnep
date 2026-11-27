@@ -84,8 +84,10 @@ def _flatten_spin_walls(groups):
 
 
 def compute_spin_wall(spins, atom_types, hi_s, hi_k, lo_s, lo_k):
-    """C^2 smooth one-sided longitudinal spin walls: high (s - s_hi)^3 and
-    dimensionless even-function low (1 - s^2 / s_lo^2)^3.
+    """GPUMD longitudinal walls, with spin magnitude s = |S|.
+
+    Outside the envelope the energy is k_hi * (s - s_hi)^3 / 3 above
+    s_hi, and k_lo * s_lo * (1 - s^2 / s_lo^2)^3 / 3 below s_lo.
 
     Returns (e_wall, mforce_wall) where mforce_wall = -d(e_wall)/d(spins).
     Purely longitudinal (zero spin torque), zero atomic force and virial,
@@ -259,10 +261,6 @@ def slim_type_config(config, keep):
     if "spin_wall" in config:
         result["spin_wall"] = _flatten_spin_walls(config["_spin_wall_groups"][i] for i in indices)
     return normalize_spin_config(result)
-
-
-def resolve_gpumd_qscaler(spin_mode, requested):
-    return bool(spin_mode) if requested is None else bool(requested)
 
 
 def spin_projection_parameters(model):

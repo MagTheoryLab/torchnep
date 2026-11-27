@@ -52,19 +52,14 @@ from .data import (read_xyz, parse_nep_in, valid_split_indices, grouped_validati
 from . import ops
 from . import __version__
 from .predict import predict_from_store
-from .spin_schema import resolve_gpumd_qscaler, resolve_spin_walls, slim_type_config
+from .spin_schema import resolve_spin_walls, slim_type_config
 from .response_training import (
-    GENERATOR_CURVE_HUBER_DELTA,
-    GENERATOR_CURVE_MEAN_WEIGHT,
-    GENERATOR_CURVE_SCALE_FLOOR,
-    GENERATOR_CURVE_SCHEMA,
     balanced_group_step_batches,
-    generator_curve_loss,
-    group_balanced_generator_rms,
-    normalized_group_batches,
-    select_generator_curve_frames,
+    check_response_training,
+    evaluate_response_loss,
     select_response_frames,
     configure_response_store,
+    response_checkpoint_fields,
     response_from_store,
 )
 
@@ -387,15 +382,6 @@ class StreamDataStore:
         response_names = sorted({str(key) for key in batch_groups if key is not None})
         response_index = {name: i for i, name in enumerate(response_names)}
         self.response_group_ids = [response_index.get(str(key), -1) for key in batch_groups]
-        response_coordinates = np.asarray([
-            float(s.get("response_coordinate", 0.0)) for s in structures
-        ], dtype=np.float32 if dtype == torch.float32 else np.float64)
-        self.response_coordinates = torch.from_numpy(
-            response_coordinates
-        ).to(dtype=dtype)
-        self.has_spin_tangent_flag = [
-            self.has_spin and "spin_tangent" in s for s in structures
-        ]
 
         np_dtype = np.float32 if dtype == torch.float32 else np.float64
         f_parts = []
@@ -489,8 +475,6 @@ class StreamDataStore:
             self.spins = list(torch.split(self._spins_all, self.natoms))
             self.mforces = list(torch.split(self._mforces_all, self.natoms))
             self.tau = list(torch.split(self._tau_all, self.natoms))
-            self.spin_tangent = list(
-                torch.split(self._tangent_all, self.natoms))
 
         self.n_energy = sum(self.has_energy_flag)
         self.n_forces = sum(self.has_forces_flag)
@@ -501,29 +485,6 @@ class StreamDataStore:
         self.has_virial = self.n_virial > 0
         self.has_mforces = self.n_mforces > 0
         self.has_tau = self.n_tau > 0
-        self.has_generator_curves = bool(
-            self.has_spin
-            and self.n > 0
-            and all(group >= 0 for group in self.response_group_ids)
-            and all(self.has_spin_tangent_flag)
-            and all(self.has_mforces_flag)
-        )
-        self.generator_curve_scale = None
-        if self.has_generator_curves:
-            target_generators = torch.stack([
-                (mforce * tangent).sum()
-                for mforce, tangent in zip(
-                    self.mforces, self.spin_tangent)
-            ])
-            response_group_ids = torch.as_tensor(
-                self.response_group_ids, dtype=torch.long)
-            self.generator_curve_scale = (
-                group_balanced_generator_rms(
-                    target_generators.detach().to(torch.float64),
-                    response_group_ids,
-                ).clamp_min(GENERATOR_CURVE_SCALE_FLOOR)
-                .to(device=device, dtype=dtype)
-            ).detach()
 
     def _cat(self, t, indices, cum):
         """Concatenate the per-frame slices of ``t`` for ``indices`` (CPU)."""
@@ -626,8 +587,6 @@ class StreamDataStore:
                     self._tau_flag_t[idx_t], nat_t)),
                 "response_group_ids": _stage(
                     self._response_group_t[idx_t]),
-                "response_coordinates": _stage(
-                    self.response_coordinates[idx_t]),
                 "has_m": bool(self._m_flag_t[idx_t].any()),
                 "has_tau": bool(self._tau_flag_t[idx_t].any()),
             })
@@ -645,7 +604,7 @@ class StreamDataStore:
     _SPIN_DEVICE_KEYS = (
         "pair_i_spin", "pair_j_spin", "rij_spin", "spins",
         "spin_tangent", "mforces", "mforce_mask", "tau", "tau_mask",
-        "response_group_ids", "response_coordinates",
+        "response_group_ids",
     )
 
     def _basis_impl(self, rij_r, rij_a):
@@ -843,8 +802,7 @@ def _preprocess_one_frame(args):
     if "spin_tangent" in frame:
         s["spin_tangent"] = frame["spin_tangent"].astype(dtype)
     for key in (
-        "response_group", "response_probe", "response_coordinate",
-        "response_branch", "contrast_spec", "response_batch_group",
+        "response_group", "contrast_spec", "response_batch_group",
         "weight", "energy_weight",
     ):
         if key in frame:
@@ -1870,32 +1828,6 @@ def _evaluate_valid_loss(valid_store, batch_size, raw_model,
             np.sqrt(mse_m), np.sqrt(mse_t))
 
 
-def evaluate_generator_curves(response_store, batch_size, raw_model,
-                              backend, normalization_scale=None):
-    """Evaluate the selected energy/mforce response objective at fixed weights."""
-    if response_store is None:
-        return None
-    was_training = raw_model.training
-    raw_model.eval()
-    weighted_sum = 0.0
-    if normalization_scale is None:
-        normalization_scale = response_store.generator_curve_scale
-    try:
-        with torch.enable_grad():
-            batches = normalized_group_batches(
-                response_store.response_group_ids, batch_size, seed=0)
-            for indices, batch_weight in batches:
-                batch = response_store.collate(indices)
-                value = response_from_store(
-                    raw_model, batch, response_store, backend, False,
-                    normalization_scale).square().sum()
-                weighted_sum += value.item() * batch_weight
-    finally:
-        if was_training:
-            raw_model.train()
-    return weighted_sum
-
-
 def _quiet_compile_logs():
     """Silence torch.compile's graph-break WARNING spam.
 
@@ -2051,10 +1983,9 @@ def train_nep(
     energy_key : name of the comment-line tag read as the reference energy
         (default ``"energy"``). Set to ``"atomization_energy"`` to train
         against atomization energies instead of totals.
-    use_gpumd_qscaler : When None, use the nep.in setting if present. Otherwise,
-        enable GPUMD's fixed descriptor reference for
-        Spin and self-consistent scaling for ordinary NEP. False computes the
-        scaler from the model's actual coefficients. For ordinary NEP, True
+    use_gpumd_qscaler : When None, use the nep.in setting (default False).
+        False computes the scaler from the model's actual coefficients.
+        True uses GPUMD's fixed descriptor reference for Spin. For ordinary NEP, True
         uses all-one reference coefficients and uniform(-1, 1) initialization
         for fresh training.
         Fine-tuning keeps the source scaler unless recompute_q_scaler=True.
@@ -2122,10 +2053,7 @@ def train_nep(
     # ---- Config (all hyperparameters from nep.in) -----------------------
     orig_config = parse_nep_in(config_file)
     if use_gpumd_qscaler is None:
-        use_gpumd_qscaler = orig_config.get("use_gpumd_qscaler")
-    use_gpumd_qscaler = resolve_gpumd_qscaler(
-        orig_config.get("spin_mode", 0), use_gpumd_qscaler
-    )
+        use_gpumd_qscaler = orig_config["use_gpumd_qscaler"]
     for line in format_config_summary(orig_config):
         _log(line)
     _log("")
@@ -2266,31 +2194,8 @@ def train_nep(
     response_loss_weight = float(config.get("lambda_spin_response", 0.0))
     response_frames, valid_response_frames = load_response_dataset(
         config, data_file, valid_frames, energy_key)
-    response_enabled = bool(response_frames)
-    if valid_response_frames and not response_enabled:
-        raise ValueError(
-            "validation contains rotation response groups but training has "
-            "none; keep at least one complete response scan in each split")
-    if response_enabled and not config["stage2"]:
-        raise ValueError(
-            "rotation response groups require stage2=1; the generator-curve "
-            "objective is intentionally activated only in Stage 2")
-    if response_enabled and valid_frames is not None \
-            and not valid_response_frames:
-        raise ValueError(
-            "training contains rotation response groups but validation has "
-            "none; provide a group-disjoint validation response scan so "
-            "nep_best is selected on the response objective")
-    if response_enabled:
-        _log(f"  response target: {config['spin_response_target']}")
-        if config["spin_response_target"] in ("energy", "both"):
-            _log(f"  energy scale: {config['spin_response_energy_scale']:g} eV/atom")
-        response_name = "signed contrasts" if config["spin_response_target"] == "contrast" else "generator curves"
-        _log(f"  {response_name}: {len(response_frames)} training frames"
-             + (f", {len(valid_response_frames)} validation frames"
-                if valid_frames is not None else ""))
-        _log(f"  generator objective: {GENERATOR_CURVE_SCHEMA}; "
-             "one complete group per ordinary optimizer step")
+    response_enabled = check_response_training(
+        config, response_frames, valid_response_frames, valid_frames is not None, _log)
 
     # Single-GPU: per-epoch shuffle is done at iteration time via
     # torch.randperm(n_structs). We deliberately do NOT pre-sort by natoms
@@ -2638,26 +2543,10 @@ def train_nep(
         "stage2_scheduler_factor": stage2_scheduler_factor,
         "stage2_scheduler_patience": stage2_scheduler_patience,
         "stop_lr": stop_lr,
-        "generator_curve_schema": (
-            GENERATOR_CURVE_SCHEMA if response_enabled else None),
-        "generator_curve_weight": (
-            response_loss_weight if response_enabled else 0.0),
-        "generator_curve_huber_delta": (
-            GENERATOR_CURVE_HUBER_DELTA if response_enabled else 0.0),
-        "generator_curve_mean_weight": (
-            GENERATOR_CURVE_MEAN_WEIGHT if response_enabled else 0.0),
-        "generator_curve_scale_floor": (
-            GENERATOR_CURVE_SCALE_FLOOR if response_enabled else 0.0),
-        "generator_curve_normalization_policy": "group_target_rms" if response_enabled else None,
+        **response_checkpoint_fields(config, response_enabled, response_loss_weight),
     }
-    if response_enabled and config.get("spin_response_target", "mforce") != "mforce":
-        cur_loss_weights["response_target"] = config["spin_response_target"]
-        cur_loss_weights["response_energy_scale"] = config["spin_response_energy_scale"]
     if raw_model.spin_mode == 1:
         cur_loss_weights["virial_components"] = 9
-        cur_loss_weights["generator_curve_step_balance"] = (
-            "exact-per-epoch" if response_enabled else None
-        )
 
     # resume_ckpt / ckpt_path were resolved before data loading (the seed
     # peek); here the full training state is actually restored.
@@ -2777,7 +2666,7 @@ def train_nep(
         if raw_model.spin_descriptor is not None:
             hdr += "  rmse_m(eV/muB)  rmse_tau(eV)"
         if response_enabled:
-            hdr += "  generator_curve"
+            hdr += "  response_loss"
         if valid_store is not None:
             # GPUMD loss.out convention: train RMSEs, then test RMSEs.
             # (The loss column is then the VALIDATION loss — it is what
@@ -2787,7 +2676,7 @@ def train_nep(
             if raw_model.spin_descriptor is not None:
                 hdr += "  rmse_m_test(eV/muB)  rmse_tau_test(eV)"
             if response_enabled:
-                hdr += "  generator_curve_test"
+                hdr += "  response_loss_test"
         loss_log.write(hdr + "\n")
 
     # All training hyperparameters (lr/scheduler/loss weights/stage2 ...)
@@ -3232,7 +3121,7 @@ def train_nep(
 
             response_metric = None
             if in_stage2 and response_store is not None:
-                response_metric = evaluate_generator_curves(
+                response_metric = evaluate_response_loss(
                     response_store, eval_batch_size, raw_model,
                     train_backend)
                 avg_loss += response_loss_weight * response_metric
@@ -3254,11 +3143,9 @@ def train_nep(
                         cur_pref_e, cur_pref_f, cur_pref_v,
                         cur_pref_m, cur_pref_tau, dtype, dev)
                 if in_stage2 and valid_response_store is not None:
-                    valid_response_metric = evaluate_generator_curves(
+                    valid_response_metric = evaluate_response_loss(
                         valid_response_store, eval_batch_size, raw_model,
-                        train_backend,
-                        normalization_scale=(
-                            response_store.generator_curve_scale))
+                        train_backend)
                     valid_loss += (
                         response_loss_weight * valid_response_metric)
             if _PROF and dev.type == "cuda":

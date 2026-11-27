@@ -52,16 +52,15 @@ from . import ops
 from . import __version__
 from .predict import predict_from_store_sharded
 from .model import slim_model
-from .spin_schema import resolve_gpumd_qscaler, slim_type_config
+from .spin_schema import slim_type_config
 from .response_training import (
-    GENERATOR_CURVE_HUBER_DELTA,
-    GENERATOR_CURVE_MEAN_WEIGHT,
-    GENERATOR_CURVE_SCALE_FLOOR,
-    GENERATOR_CURVE_SCHEMA,
     balanced_group_step_batches,
-    generator_curve_loss,
+    check_response_training,
     configure_response_store,
+    evaluate_response_loss,
+    response_checkpoint_fields,
     response_from_store,
+    select_response_frames,
 )
 
 
@@ -184,7 +183,6 @@ from .train import (
     _restore_scheduler_state,
     _trim_loss_log, _accumulate_true_loss_sums,
     _load_finetune_weights, _read_resume_metadata,
-    evaluate_generator_curves,
     _make_optimizer, _make_lr_scheduler, _scheduler_step,
     _compile_check, _quiet_compile_logs, _maybe_enable_tf32,
     _clean_warning_format, _default_alloc_conf,
@@ -492,10 +490,7 @@ def train_nep_sharded(
     if orig_config.get("response_refine", False):
         raise ValueError("response_refine is single-device L-BFGS; use train_nep, not DDP")
     if use_gpumd_qscaler is None:
-        use_gpumd_qscaler = orig_config.get("use_gpumd_qscaler")
-    use_gpumd_qscaler = resolve_gpumd_qscaler(
-        orig_config.get("spin_mode", 0), use_gpumd_qscaler
-    )
+        use_gpumd_qscaler = orig_config["use_gpumd_qscaler"]
     if is_main:
         for line in format_config_summary(orig_config):
             _log(line)
@@ -738,8 +733,6 @@ def train_nep_sharded(
     response_frames, valid_response_frames = load_response_dataset(
         config, data_file, valid_frames, energy_key)
     if response_frames and _stream_valid_local is not None:
-        from .response_training import select_response_frames
-
         # Check all real held-out frames locally, then replicate only the
         # response observations needed to score whole groups on every rank.
         indexed_holdout = [(idx, frame) for idx, frame, real in zip(
@@ -761,27 +754,9 @@ def train_nep_sharded(
             config.get("spin_response_target", "mforce"))
         del ordered
         del indexed_holdout, observations, gathered
-    response_enabled = bool(response_frames)
-    if valid_response_frames and not response_enabled:
-        raise ValueError(
-            "validation contains rotation response groups but training has "
-            "none; keep at least one complete response scan in each split")
-    if response_enabled and not config["stage2"]:
-        raise ValueError(
-            "rotation response groups require stage2=1; the generator-curve "
-            "objective is intentionally activated only in Stage 2")
-    if response_enabled and contract_valid_frames is not None \
-            and not valid_response_frames:
-        raise ValueError(
-            "training contains rotation response groups but validation has "
-            "none; provide a group-disjoint validation response scan so "
-            "nep_best is selected on the response objective")
-    if response_enabled:
-        _log(f"  generator curves: {len(response_frames)} training frames"
-             + (f", {len(valid_response_frames)} validation frames"
-                if contract_valid_frames is not None else ""))
-        _log(f"  generator objective: {GENERATOR_CURVE_SCHEMA}; "
-             "one replicated complete group per ordinary optimizer step")
+    response_enabled = check_response_training(
+        config, response_frames, valid_response_frames,
+        contract_valid_frames is not None, _log)
     if not streamed:
         n_total = len(frames)
 
@@ -1288,26 +1263,10 @@ def train_nep_sharded(
         "stage2_scheduler_patience": config.get(
             "stage2_scheduler_patience", scheduler_patience),
         "stop_lr": stop_lr,
-        "generator_curve_schema": (
-            GENERATOR_CURVE_SCHEMA if response_enabled else None),
-        "generator_curve_weight": (
-            response_loss_weight if response_enabled else 0.0),
-        "generator_curve_huber_delta": (
-            GENERATOR_CURVE_HUBER_DELTA if response_enabled else 0.0),
-        "generator_curve_mean_weight": (
-            GENERATOR_CURVE_MEAN_WEIGHT if response_enabled else 0.0),
-        "generator_curve_scale_floor": (
-            GENERATOR_CURVE_SCALE_FLOOR if response_enabled else 0.0),
-        "generator_curve_normalization_policy": "group_target_rms" if response_enabled else None,
+        **response_checkpoint_fields(config, response_enabled, response_loss_weight),
     }
-    if response_enabled and config.get("spin_response_target", "mforce") != "mforce":
-        cur_loss_weights["response_target"] = config["spin_response_target"]
-        cur_loss_weights["response_energy_scale"] = config["spin_response_energy_scale"]
     if raw_model.spin_mode == 1:
         cur_loss_weights["virial_components"] = 9
-        cur_loss_weights["generator_curve_step_balance"] = (
-            "exact-per-epoch" if response_enabled else None
-        )
 
     # resume_ckpt / ckpt_path were resolved before data loading (the seed
     # peek); here the full training state is actually restored.
@@ -1434,7 +1393,7 @@ def train_nep_sharded(
             if raw_model.spin_descriptor is not None:
                 hdr += "  rmse_m(eV/muB)  rmse_tau(eV)"
             if response_enabled:
-                hdr += "  generator_curve"
+                hdr += "  response_loss"
             if valid_store is not None:
                 # GPUMD loss.out convention: train RMSEs, then test RMSEs.
                 # (The loss column is then the VALIDATION loss — it is what
@@ -1444,7 +1403,7 @@ def train_nep_sharded(
                 if raw_model.spin_descriptor is not None:
                     hdr += "  rmse_m_test(eV/muB)  rmse_tau_test(eV)"
                 if response_enabled:
-                    hdr += "  generator_curve_test"
+                    hdr += "  response_loss_test"
             loss_log.write(hdr + "\n")
 
     # All training hyperparameters (lr/scheduler/loss weights/stage2 ...)
@@ -1891,7 +1850,7 @@ def train_nep_sharded(
 
             response_metric = None
             if in_stage2 and response_store is not None:
-                response_metric = evaluate_generator_curves(
+                response_metric = evaluate_response_loss(
                     response_store, eval_batch_size, raw_model,
                     train_backend)
                 avg_loss += response_loss_weight * response_metric
@@ -1919,11 +1878,9 @@ def train_nep_sharded(
                     fit_energy_offset=False)
                 v_rmse_s *= EV_PER_A3_TO_GPa
                 if in_stage2 and valid_response_store is not None:
-                    valid_response_metric = evaluate_generator_curves(
+                    valid_response_metric = evaluate_response_loss(
                         valid_response_store, eval_batch_size, raw_model,
-                        train_backend,
-                        normalization_scale=(
-                            response_store.generator_curve_scale))
+                        train_backend)
                     valid_loss += (
                         response_loss_weight * valid_response_metric)
             dt = time.time() - t_epoch

@@ -167,7 +167,7 @@ def _assert_outputs(output):
                                np.tile(np.diag([0.05] * 3).ravel() / 3, (3, 1)))
     assert np.isfinite(mforce_test[:, 3:]).all()
     header = (output / "loss.out").read_text().splitlines()[0]
-    assert "generator_curve" in header
+    assert "response_loss" in header.split()
 
 
 def test_gpumd_spin_scaler_reference_matches_c516(tmp_path):
@@ -195,8 +195,9 @@ def test_gpumd_spin_scaler_reference_matches_c516(tmp_path):
 
 
 @pytest.mark.parametrize("input_scaler, api_scaler, expected_gpumd", [
-    (None, None, True),
-    (0, None, False),
+    (None, None, False),
+    (1, None, True),
+    (1, False, False),
     (0, True, True),
 ])
 def test_single_device_oc_training_smoke(tmp_path, input_scaler, api_scaler, expected_gpumd):
@@ -222,7 +223,7 @@ def test_single_device_oc_training_smoke(tmp_path, input_scaler, api_scaler, exp
     log = (output / "output.log").read_text()
     assert "O3 curriculum" not in log
     assert "forces: analytical" in log
-    assert "generator curves: 3 training frames, 3 validation frames" in log
+    assert "response data: 3 training frames, 3 validation frames" in log
     from torchnep.response_training import GENERATOR_CURVE_SCHEMA
     assert GENERATOR_CURVE_SCHEMA in log
     assert "use_gpumd_qscaler: descriptor coeffs" not in log
@@ -281,8 +282,8 @@ def test_two_rank_oc_training_smoke(tmp_path):
     log = (output / "output.log").read_text()
     from torchnep.response_training import GENERATOR_CURVE_SCHEMA
     assert GENERATOR_CURVE_SCHEMA in log
-    assert "one replicated complete group per ordinary optimizer step" in log
-    assert "using the GPUMD c516 Spin reference" in log
+    assert "response data: 3 training frames, 3 validation frames" in log
+    assert "use_gpumd_qscaler: disabled; using the model's descriptor coefficients" in log
 
 
 def test_spin_wall_checkpoint_resume(tmp_path):
@@ -339,7 +340,9 @@ def test_two_rank_spin_q_scaler_excludes_padding(tmp_path, streamed, auto_wall, 
         text += "spin_wall 0 0 0 0  .5 1 .95 2  0 0 0 0\n"
         valid_file = None
         high, low = [.95], [.5]
-    config.write_text(text + f"use_gpumd_qscaler {int(use_gpumd_qscaler)}\n")
+    if auto_wall:
+        text += f"use_gpumd_qscaler {int(use_gpumd_qscaler)}\n"
+    config.write_text(text)
     single = tmp_path / "single-spin"
     train_nep(
         str(config), str(xyz), output_dir=str(single), device="cpu",

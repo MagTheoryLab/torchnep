@@ -31,3 +31,7 @@ stage2_lambda_f 0.05
 stage2_lambda_v 0.1
 stage2_lambda_m 1.0
 stage2_lambda_tau 0.0
+
+# Optional grouped response supervision with response.xyz beside train.xyz.
+# lambda_spin_response 0.1
+# spin_response_target mforce

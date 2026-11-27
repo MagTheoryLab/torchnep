@@ -163,6 +163,10 @@ An exported potential with enabled walls has one numeric `spin_wall` line
 with four values per element, in lower-threshold, lower-stiffness,
 upper-threshold, upper-stiffness order. A disabled side is stored as `0 0`.
 The metadata is omitted when both walls are disabled for every element.
+Wall-enabled exports require a GPUMD build that includes
+[the upstream spin-wall implementation](https://github.com/brucefan1983/GPUMD/pull/1926).
+The Sai `gpumd/c516` release `017f844` predates this implementation and
+accepts wall-free spin potentials.
 
 Select `model nep_spin` and `spin_version 1`. The C3/L2/O2 default has 34
 magnetic coordinates with SOC, 31 without SOC.
@@ -279,7 +283,7 @@ function (`train_nep` / `train_nep_sharded`):
 | `recompute_q_scaler` | `False` | only with `finetune_from`: recompute the descriptor scaler on the new data instead of keeping the source model's |
 | `slim_types` | `False` | drop element types absent from the dataset |
 | `energy_key` | `"energy"` | comment-line tag read as reference energy (e.g. `"atomization_energy"`) |
-| `use_gpumd_qscaler` | `None` | Defaults to `True` for Spin (fixed GPUMD c516 descriptor reference) and `False` for ordinary NEP (self-consistent scaling). `True` for ordinary NEP selects generation-0 initialization |
+| `use_gpumd_qscaler` | `None` | Uses the `nep.in` setting, which defaults to `0` (self-consistent scaling). `True` uses the fixed GPUMD c516 descriptor reference for Spin and generation-0 initialization for ordinary NEP |
 | `run_seed` | `None` | master RNG seed. `None` = random each run; an int makes the run reproducible (weight init + batch shuffle). Saved in `checkpoint.pt`, restored on resume |
 | `valid_file` | `None` | validation `.xyz`, `nep_best` and the plateau LR schedule follow the validation loss; writes GPUMD-style `*_test.out` |
 | `valid_ratio` | `None` | hold out this fraction (e.g. `0.1`) of `data_file` as the validation set; the split is drawn from `run_seed` and preserved on resume. Mutually exclusive with `valid_file` |
@@ -297,7 +301,7 @@ function (`train_nep` / `train_nep_sharded`):
 | `checkpoint.pt`    | Full training state |
 | `checkpoint_stage1.pt` | Full end-of-Stage-1 checkpoint |
 | `output.log`       | Full console log |
-| `loss.out`         | Per-epoch: epoch, loss, RMSE_E/F/V/stress and, for spin models, RMSE_MF/Tau; a validation set appends the matching test columns and makes validation loss the monitored loss |
+| `loss.out`         | Epoch, loss, RMSE_E/F/V/stress and, for spin models, RMSE_MF/Tau. Enabled response training adds `response_loss` and, with validation, `response_loss_test`. Validation loss drives model selection |
 | `energy_train.out` | Per-frame predicted vs reference E/atom (eV/atom) |
 | `force_train.out` | Per-atom predicted vs reference Fx Fy Fz (eV/Å) |
 | `virial_train.out` | Per-frame predicted vs reference virial (eV/atom). NEP-Spin writes nine row-major components per block. Ordinary NEP uses xx yy zz xy yz zx. |
@@ -589,12 +593,15 @@ The `torchnep/` package is organised as follows:
 | `__init__.py` | Public API — re-exports the entry points `train_nep`, `train_nep_sharded`, `predict_dataset`, `predict_dataset_sharded` |
 | `data.py` | I/O and parsing — reads extended-XYZ frames and `nep.in`, plus the NumPy brute-force neighbor builder used for training |
 | `neighbor.py` | PyTorch linked-cell (cell-list) neighbor search, O(N) for the large structures of an ASE-driven MD run |
-| `model.py` | Trainable NEP4 model (`NEPModel`) as an `nn.Module`, per-type fitting nets, ZBL, and `slim_model` |
+| `model.py` | Trainable ordinary and spin NEP, with per-element fitting nets and analytical property derivatives |
+| `magnetic_polynomial.py` | Magnetic tensor descriptor and its position/spin pullback |
+| `spin_schema.py` | Spin configuration, moment walls, and named-block potential I/O |
 | `ops.py` | Core differentiable kernels — Chebyshev/angular basis, descriptors, ANN evaluation, ZBL; pure-PyTorch `loop`/`bmm`/`mulsum` backends |
 | `nep.py` | `NEPCalculator` — loads a `nep.txt` and computes energy/forces/virial/descriptors for single structures |
 | `predict.py` | Streamed, batched full-dataset inference (`predict_dataset`), writing GPUMD-compatible `*_train.out` files |
 | `train.py` | Single-GPU/CPU training (`train_nep`): host-resident streaming data store (`StreamDataStore` + prefetching `iter_collated`), two-stage loop, schedulers, checkpoint/restart, periodic predict |
 | `train_sharded.py` | Data-sharded multi-GPU/multi-node training (`train_nep_sharded`) via DDP |
+| `response_training.py`, `contrast.py` | Complete-group response data and training objectives |
 | `compiled_autograd.py` | `torch.compile` for the autograd force path: the first-order dE/drij gradient is materialized into the graph with `make_fx`, so `use_autograd_forces=True` + `use_compile=True` runs one fused dynamic-shape graph instead of an uncompilable double backward |
 | `ase_calculator.py` | ASE `Calculator` wrapper (`NEP`) for relaxation, MD, EOS, phonons, … |
 | `constants.py` | Shared constants — element table, covalent radii, NEP polynomial coefficients |

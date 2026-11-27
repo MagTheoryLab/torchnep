@@ -22,9 +22,8 @@ from torchnep.model import NEPModel
 from torchnep.response_training import (
     GENERATOR_CURVE_SCHEMA,
     complete_group_batches,
-    generator_curve_loss,
-    group_balanced_generator_rms,
     normalized_group_batches,
+    response_residual,
     select_generator_curve_frames,
 )
 from torchnep.spin_diagnostics import (
@@ -268,41 +267,25 @@ def test_generator_curve_selection_and_complete_group_batches():
                     and {3, 4, 5} & set(batch)) for batch in batches)
 
 
-def test_generator_curve_loss_removes_group_intercept_but_keeps_shape():
-    tangent = torch.tensor([[1.0, 0.0, 0.0]] * 3)
-    struct_idx = torch.arange(3)
-    groups = torch.zeros(3, dtype=torch.long)
-    coordinates = torch.tensor([-1.0, 0.0, 1.0])
-    target = torch.tensor([[1.0, 0.0, 0.0],
-                           [2.0, 0.0, 0.0],
-                           [3.0, 0.0, 0.0]])
-    shifted = target + torch.tensor([5.0, 0.0, 0.0])
-    exact = generator_curve_loss(
-        shifted, target, tangent, struct_idx, groups, coordinates, 3,
-        mean_weight=0.0)
-    assert exact.item() < 1.0e-12
-    wrong_shape = target[[0, 2, 1]]
-    wrong = generator_curve_loss(
-        wrong_shape, target, tangent, struct_idx, groups, coordinates, 3)
-    assert wrong.item() > 1.0e-3
+def _generator_loss(predicted, target, tangent, struct_idx, groups):
+    batch = dict(mforces=target, spin_tangent=tangent, struct_idx=struct_idx,
+                 response_group_ids=groups, num_structures=groups.numel())
+    return response_residual(dict(mforces=predicted), batch).square().sum()
 
 
 def test_generator_curve_mean_term_preserves_constant_response():
     tangent = torch.tensor([[1.0, 0.0, 0.0]] * 3)
     struct_idx = torch.arange(3)
     groups = torch.zeros(3, dtype=torch.long)
-    coordinates = torch.tensor([-1.0, 0.0, 1.0])
     target = torch.tensor([[1.0, 0.0, 0.0],
                            [2.0, 0.0, 0.0],
                            [3.0, 0.0, 0.0]])
     shifted = target + torch.tensor([1.0, 0.0, 0.0])
-    joint = generator_curve_loss(
-        shifted, target, tangent, struct_idx, groups, coordinates, 3)
-    centered_only = generator_curve_loss(
-        shifted, target, tangent, struct_idx, groups, coordinates, 3,
-        mean_weight=0.0)
-    assert joint.item() > 1.0e-3
-    assert centered_only.item() < 1.0e-12
+    mean_only = 0.25 * 0.5 / target[:, 0].square().mean()
+    torch.testing.assert_close(
+        _generator_loss(shifted, target, tangent, struct_idx, groups), mean_only)
+    wrong_shape = _generator_loss(target[[0, 2, 1]], target, tangent, struct_idx, groups)
+    assert wrong_shape.item() > 1.0e-3
 
 
 def test_rotation_curve_requires_three_distinct_coordinates():
@@ -485,11 +468,7 @@ def test_generator_curve_is_neutral_to_sin_cos_and_sin2_targets():
     tangent[:, 0] = 1.0
     struct_idx = torch.arange(target_values.numel())
     groups = torch.arange(len(waves)).repeat_interleave(n_points)
-    coordinates = theta.repeat(len(waves))
-
-    loss = generator_curve_loss(
-        predicted, target, tangent, struct_idx, groups, coordinates,
-        target_values.numel(), mean_weight=0.0)
+    loss = _generator_loss(predicted, target, tangent, struct_idx, groups)
     loss.backward()
     gradient_norms = predicted.grad[:, 0].reshape(len(waves), n_points).norm(
         dim=1)
@@ -514,8 +493,7 @@ def test_generator_curve_zero_mean_and_zero_target_scales_stay_finite():
     target[:, 0] = cosine
     shifted = target.clone()
     shifted[:, 0] += 0.1
-    zero_mean_loss = generator_curve_loss(
-        shifted, target, tangent, struct_idx, groups, theta, n_points)
+    zero_mean_loss = _generator_loss(shifted, target, tangent, struct_idx, groups)
     torch.testing.assert_close(
         zero_mean_loss,
         torch.tensor(0.0025, dtype=dtype),
@@ -524,9 +502,7 @@ def test_generator_curve_zero_mean_and_zero_target_scales_stay_finite():
     zero_target = torch.zeros_like(target)
     small_prediction = torch.zeros_like(target)
     small_prediction[:, 0] = 1.0e-7 * cosine
-    zero_target_loss = generator_curve_loss(
-        small_prediction, zero_target, tangent, struct_idx, groups, theta,
-        n_points)
+    zero_target_loss = _generator_loss(small_prediction, zero_target, tangent, struct_idx, groups)
     assert torch.isfinite(zero_target_loss)
     assert 0.0 < zero_target_loss.item() < 1.0
 
@@ -552,17 +528,16 @@ def test_generator_curve_group_replication_and_batch_packing_are_invariant():
         target[:, 0] = values
         tangent = torch.zeros_like(target)
         tangent[:, 0] = 1.0
-        return target, tangent, errors, torch.tensor(group_ids), \
-            theta.repeat(repeats * len(waves))
+        return target, tangent, errors, torch.tensor(group_ids)
 
     def full_loss_and_gradient(repeats):
-        target, tangent, errors, groups, coordinates = make_case(repeats)
+        target, tangent, errors, groups = make_case(repeats)
         amplitude = torch.tensor(0.4, dtype=dtype, requires_grad=True)
         predicted = target.clone()
         predicted[:, 0] += amplitude * errors
-        loss = generator_curve_loss(
+        loss = _generator_loss(
             predicted, target, tangent, torch.arange(target.shape[0]),
-            groups, coordinates, target.shape[0], mean_weight=0.0)
+            groups)
         loss.backward()
         return loss.detach(), amplitude.grad.detach()
 
@@ -571,39 +546,18 @@ def test_generator_curve_group_replication_and_batch_packing_are_invariant():
     torch.testing.assert_close(once[0], twice[0], rtol=1.0e-12, atol=1.0e-12)
     torch.testing.assert_close(once[1], twice[1], rtol=1.0e-12, atol=1.0e-12)
 
-    target, tangent, errors, groups, coordinates = make_case(1)
+    target, tangent, errors, groups = make_case(1)
     predicted = target.clone()
     predicted[:, 0] += 0.4 * errors
-    full = generator_curve_loss(
-        predicted, target, tangent, torch.arange(target.shape[0]), groups,
-        coordinates, target.shape[0], mean_weight=0.0)
+    full = _generator_loss(
+        predicted, target, tangent, torch.arange(target.shape[0]), groups)
     for packed_size in (n_points, 2 * n_points + 1):
         packed = full.new_zeros(())
         for indices, weight in normalized_group_batches(
                 groups.tolist(), packed_size, seed=9):
             index = torch.tensor(indices, dtype=torch.long)
-            packed = packed + weight * generator_curve_loss(
+            packed = packed + weight * _generator_loss(
                 predicted[index], target[index], tangent[index],
-                torch.arange(index.numel()), groups[index],
-                coordinates[index], index.numel(), mean_weight=0.0,
-                normalization_scale=target[:, 0].square().mean().sqrt())
+                torch.arange(index.numel()), groups[index])
         torch.testing.assert_close(
             packed, full, rtol=1.0e-12, atol=1.0e-12)
-
-
-def test_generator_scale_is_group_balanced_for_unequal_scan_lengths():
-    short = torch.tensor([1.0, -1.0], dtype=torch.float64)
-    long = torch.tensor([4.0, -4.0], dtype=torch.float64)
-    expected = torch.tensor(8.5, dtype=torch.float64).sqrt()
-
-    values = torch.cat((short, long))
-    groups = torch.tensor([0, 0, 1, 1])
-    torch.testing.assert_close(
-        group_balanced_generator_rms(values, groups), expected)
-
-    repeated_values = torch.cat((short, long.repeat(7)))
-    repeated_groups = torch.tensor([0, 0] + [1] * 14)
-    torch.testing.assert_close(
-        group_balanced_generator_rms(repeated_values, repeated_groups),
-        expected,
-    )
