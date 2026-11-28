@@ -130,8 +130,13 @@ def test_streamed_ddp_contrast_ratio_validation(tmp_path, leak):
     config, xyz = write_contrast_case(tmp_path)
     profiles = [_energy_contrast_frames(xyz, name, 2, shift, 10.0)
                 for name, shift in (("a", 0.1), ("b", 0.4))]
-    response = tmp_path / "response.xyz"
-    response.write_text(_energy_contrast_frames(xyz, "response", 1, 0.7, 0.0))
+    response = tmp_path / "phase-reference.xyz"
+    blocks = _energy_contrast_frames(xyz, "response", 1, 0.7, 0.0).splitlines()
+    blocks[6] = blocks[6].replace('Lattice="6 ', 'Lattice="7 ')
+    response.write_text("\n".join(blocks).replace(
+        "response_observable=energy", "response_observable=phase_energy"
+    ) + "\n")
+    (tmp_path / "response.xyz").unlink()
     xyz.write_text("".join(profiles))
     frames = read_xyz(xyz, spin_mode=1)
     heldout = grouped_validation_indices(frames, 0.25, 7)
@@ -147,12 +152,12 @@ def test_streamed_ddp_contrast_ratio_validation(tmp_path, leak):
 from torchnep import train_nep_sharded
 train_nep_sharded(sys.argv[1], sys.argv[2], output_dir=sys.argv[3],
     precision="float64", use_compile=False, restart=False, run_seed=7,
-    valid_ratio=.25, checkpoint_interval=1, prediction_interval=0)
+    valid_ratio=.25, checkpoint_interval=1, prediction_interval=0, response_file=sys.argv[4])
 """)
     out = tmp_path / "out"
     result = subprocess.run([sys.executable, "-m", "torch.distributed.run",
                              "--standalone", "--nproc_per_node=2", str(driver),
-                             str(config), str(xyz), str(out)],
+                             str(config), str(xyz), str(out), str(response)],
                             env=dict(os.environ, TORCHNEP_STREAM_THRESHOLD="0",
                                      CUDA_VISIBLE_DEVICES="", OMP_NUM_THREADS="1"),
                             capture_output=True, text=True, timeout=60)

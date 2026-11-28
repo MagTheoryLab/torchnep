@@ -367,3 +367,35 @@ def test_ratio_split_keeps_whole_profiles_and_matches_export(tmp_path):
     assert count == len(idx)
     lines = text.splitlines(keepends=True)
     assert Path(exported_test).read_text() == "".join("".join(lines[5*i:5*(i+1)]) for i in idx)
+
+
+def test_explicit_response_file_with_phase_energy(tmp_path):
+    config, xyz = write_contrast_case(tmp_path)
+    sidecar = tmp_path / "phase-references.xyz"
+    blocks = (tmp_path / "response.xyz").read_text().splitlines()
+    phase_a, phase_b = blocks[:5], blocks[5:10]
+    for block in (phase_a, phase_b):
+        block[1] = block[1].replace("observable=energy", "observable=phase_energy")
+    phase_b[1] = phase_b[1].replace('Lattice="6 ', 'Lattice="7 ')
+    fields = phase_b[2].split()
+    fields[1] = str(float(fields[1]) + 0.15)
+    phase_b[2] = " ".join(fields)
+    sidecar.write_text("\n".join(phase_a + phase_b + blocks[10:]) + "\n")
+    (tmp_path / "response.xyz").unlink()
+    cfg = parse_nep_in(config)
+    selected, _ = load_response_dataset(cfg, xyz, None, response_file=sidecar)
+    phase = selected[:2]
+    assert all(f["contrast_spec"][1] == "energy" for f in phase)
+    assert not np.array_equal(phase[0]["positions"], phase[1]["positions"])
+    assert not np.array_equal(phase[0]["cell"], phase[1]["cell"])
+    mismatch = dict(phase[1], species=["O"] * phase[1]["natoms"])
+    with pytest.raises(ValueError, match="identical species counts"):
+        select_contrasts([phase[0], mismatch])
+    with pytest.raises(ValueError, match="geometry"):
+        select_contrasts([dict(f, response_observable="energy") for f in phase])
+
+    out = tmp_path / "out"
+    train_nep(str(config), str(xyz), output_dir=str(out), device="cpu",
+              use_compile=False, restart=False, response_file=str(sidecar))
+    saved = torch.load(out / "checkpoint.pt", weights_only=False)
+    assert saved["valid_info"]["response"]["path"] == str(sidecar.resolve())

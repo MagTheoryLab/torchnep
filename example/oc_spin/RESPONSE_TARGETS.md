@@ -1,6 +1,7 @@
 # Grouped response supervision (TorchNEP)
 
-Put `response.xyz` beside `train.xyz`. Keep complete E/F/spin/MF labels;
+Put `response.xyz` beside `train.xyz`, or pass an explicit `response_file`
+path to `train_nep` or `train_nep_sharded`. Keep complete E/F/spin/MF labels;
 virial is optional. Response observations are separate from the ordinary
 training sampler. Put a frame in `train.xyz` too if its absolute labels
 should contribute to the ordinary loss.
@@ -223,3 +224,10 @@ real `mforce` labels in eV/μB. The group fits the central difference of the
 site torque spin × mforce on active magnetic sites. Its `response_scale` is
 in eV/Å. The coefficients follow from the coordinates. Keep all amplitudes
 and modes of a mother structure together when splitting train and validation.
+
+For a relative energy between two phases, set `response_observable=phase_energy`
+on both frames of a signed contrast. Use the same species counts and
+consistent electronic-structure references. Cells, positions and atom
+ordering may differ. Set coefficients `-1/N` and `+1/N` for `N` formula
+units per frame, and express `response_scale` in eV per formula unit.
+Ordinary `energy` and `force` contrasts still enforce their geometry rules.

@@ -312,6 +312,7 @@ def train_nep_sharded(
     valid_file: str = None,
     valid_ratio: float = None,
     valid_strategy: str = "stratified",
+    response_file: str = None,
 ):
     """Data-sharded NEP training.  Launch via torchrun (or any launcher that
     sets RANK / LOCAL_RANK / WORLD_SIZE / MASTER_ADDR / MASTER_PORT).
@@ -525,7 +526,7 @@ def train_nep_sharded(
     _log("----")
     lineage_holder = [
         build_data_lineage(data_file, valid_file, valid_ratio, energy_key,
-                           config.get("lambda_spin_response", 0.0))
+                           config.get("lambda_spin_response", 0.0), response_file=response_file)
         if is_main else None
     ]
     dist.broadcast_object_list(lineage_holder, src=0)
@@ -731,7 +732,7 @@ def train_nep_sharded(
         validate_response_group_disjoint(frames, valid_frames)
     response_loss_weight = float(config.get("lambda_spin_response", 0.0))
     response_frames, valid_response_frames = load_response_dataset(
-        config, data_file, valid_frames, energy_key)
+        config, data_file, valid_frames, energy_key, response_file=response_file)
     if response_frames and _stream_valid_local is not None:
         # Check all real held-out frames locally, then replicate only the
         # response observations needed to score whole groups on every rank.

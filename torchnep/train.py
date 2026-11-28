@@ -1035,7 +1035,7 @@ def record_response_split(lineage, indices):
 
 
 def build_data_lineage(data_file, valid_file, valid_ratio,
-                       energy_key="energy", response_weight=0.0):
+                       energy_key="energy", response_weight=0.0, response_file=None):
     """Content-address the data contract saved in a training checkpoint."""
     def _identity(path):
         digest = hashlib.sha256()
@@ -1055,9 +1055,7 @@ def build_data_lineage(data_file, valid_file, valid_ratio,
         "energy_key": energy_key,
     }
     if response_weight > 0:
-        if not os.path.isfile(response_data_path(data_file)):
-            raise ValueError("lambda_spin_response > 0 requires response.xyz beside train.xyz")
-        result["response"] = _identity(response_data_path(data_file))
+        result["response"] = _identity(required_response_path(data_file, response_file))
     return result
 
 
@@ -1066,7 +1064,16 @@ def response_data_path(data_file):
     return os.path.join(os.path.dirname(os.path.abspath(data_file)), "response.xyz")
 
 
-def load_response_dataset(config, data_file, valid_frames, energy_key="energy"):
+def required_response_path(data_file, response_file):
+    path = response_data_path(data_file) if response_file is None else os.fspath(response_file)
+    if not os.path.isfile(path):
+        if response_file is None:
+            raise ValueError("lambda_spin_response > 0 requires response.xyz beside train.xyz")
+        raise ValueError(f"response_file does not exist: {path}")
+    return path
+
+
+def load_response_dataset(config, data_file, valid_frames, energy_key="energy", response_file=None):
     """Load complete response groups without adding ordinary observations."""
     weight = float(config.get("lambda_spin_response", 0.0))
     if not math.isfinite(weight) or weight < 0:
@@ -1075,9 +1082,7 @@ def load_response_dataset(config, data_file, valid_frames, energy_key="energy"):
         return [], []
     if config.get("spin_mode", 0) != 1:
         raise ValueError("lambda_spin_response requires model nep_spin")
-    path = response_data_path(data_file)
-    if not os.path.isfile(path):
-        raise ValueError("lambda_spin_response > 0 requires response.xyz beside train.xyz")
+    path = required_response_path(data_file, response_file)
     frames = read_xyz(path, energy_key=energy_key, spin_mode=1)
     for index, frame in enumerate(frames):
         required = (("spins",) if config.get("spin_response_target") == "contrast"
@@ -1930,6 +1935,7 @@ def train_nep(
     valid_file: str = None,
     valid_ratio: float = None,
     valid_strategy: str = "stratified",
+    response_file: str = None,
 ):
     """Train a NEP model on a single device (GPU / CPU / MPS).
 
@@ -1941,6 +1947,8 @@ def train_nep(
     Parameters
     ----------
     config_file, data_file, output_dir : paths.
+    response_file : optional path for Stage 2 response data. Defaults to
+        response.xyz beside data_file when response loss is enabled.
     device : "cuda" | "cpu" | "mps" — auto-detected if omitted.
     precision : "float32" (default) or "float64".
     use_autograd_forces : True -> autograd-through-rij forces (slower, gold
@@ -2018,7 +2026,8 @@ def train_nep(
                              "no resume, scaler recomputation, type slimming or random split")
         return refine_response(config_file, data_file, finetune_from,
                                output_dir=output_dir, device=device,
-                               valid_file=valid_file, energy_key=energy_key)
+                               valid_file=valid_file, energy_key=energy_key,
+                               response_file=response_file)
 
     # ---- Device ----------------------------------------------------------
     if device is None:
@@ -2126,7 +2135,7 @@ def train_nep(
     # snapshot and a later resume will fail rather than bless new contents.
     initial_data_lineage = build_data_lineage(
         data_file, valid_file, valid_ratio, energy_key,
-        config.get("lambda_spin_response", 0.0))
+        config.get("lambda_spin_response", 0.0), response_file=response_file)
     frames = read_xyz(data_file, energy_key=energy_key, spin_mode=config.get("spin_mode", 0))
     _log(f"  read {len(frames)} structures from {data_file} "
          f"(energy label: {energy_key})")
@@ -2193,7 +2202,7 @@ def train_nep(
 
     response_loss_weight = float(config.get("lambda_spin_response", 0.0))
     response_frames, valid_response_frames = load_response_dataset(
-        config, data_file, valid_frames, energy_key)
+        config, data_file, valid_frames, energy_key, response_file=response_file)
     response_enabled = check_response_training(
         config, response_frames, valid_response_frames, valid_frames is not None, _log)
 

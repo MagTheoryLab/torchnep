@@ -1,6 +1,6 @@
-"""Signed, within-geometry contrasts of magnetic states, with equal weight per group."""
+"""Signed contrasts of magnetic states and phases, weighted per group."""
 
-from collections import defaultdict
+from collections import Counter, defaultdict
 
 import numpy as np
 import torch
@@ -53,9 +53,12 @@ def select_contrasts(frames, active_species=None):
     for group, members in sorted(groups.items()):
         first = members[0]
         kind = first.get("response_observable")
+        phase_energy = kind == "phase_energy"
+        if phase_energy:
+            kind = "energy"
         label = {"energy": "energy", "force": "forces", "pressure": "virial", "torque_slope": "mforces"}.get(kind)
         if label is None:
-            raise ValueError(f"{group}: expected energy, force, pressure or torque_slope observable")
+            raise ValueError(f"{group}: expected energy, phase_energy, force, pressure or torque_slope observable")
         scale = float(first.get("response_scale", np.nan))
         weights = np.array(
             [float(f.get("response_coefficient", np.nan)) for f in members]
@@ -81,6 +84,9 @@ def select_contrasts(frames, active_species=None):
             raise ValueError(
                 f"{group}: require nonzero signed coefficients summing to zero"
             )
+        if phase_energy and (len(members) != 2 or
+                             Counter(members[1]["species"]) != Counter(first["species"])):
+            raise ValueError(f"{group}: phase_energy requires two frames with identical species counts")
         mode = first.get("response_mode")
         tensor = first.get("response_tensor")
         if (mode is not None and kind != "force") or (
@@ -106,7 +112,8 @@ def select_contrasts(frames, active_species=None):
             proj = rows.reshape(-1, first["natoms"], 3)
         geometries = defaultdict(list)
         for i, f in enumerate(members):
-            geometries[f.get("response_geometry")].append(i)
+            geometry = None if phase_energy else f.get("response_geometry")
+            geometries[geometry].append(i)
         if None in geometries and len(geometries) > 1:
             raise ValueError(
                 f"{group}: specify response_geometry on every frame or none"
@@ -127,7 +134,7 @@ def select_contrasts(frames, active_species=None):
                     if (
                         np.shape(f[key]) != shape
                         or not np.isfinite(f[key]).all()
-                        or ((kind != "torque_slope" or key == "cell")
+                        or (not phase_energy and (kind != "torque_slope" or key == "cell")
                             and not np.allclose(f[key], reference[key], atol=1e-7, rtol=0))
                     ):
                         raise ValueError(f"{group}: inconsistent fixed geometry")
@@ -146,10 +153,10 @@ def select_contrasts(frames, active_species=None):
             if not len(proj):
                 raise ValueError(f"{group}: torque_slope requires magnetic sites")
         for i, f in enumerate(members):
-            if tuple(f["species"]) != tuple(first["species"]):
+            if not phase_energy and tuple(f["species"]) != tuple(first["species"]):
                 raise ValueError(f"{group}: inconsistent atom ordering")
             if (
-                f.get("response_observable") != kind
+                f.get("response_observable") != first.get("response_observable")
                 or float(f.get("response_scale", np.nan)) != scale
                 or any(
                     not np.array_equal(f.get(k), first.get(k))

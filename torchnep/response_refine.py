@@ -180,7 +180,7 @@ def _metrics(model, store):
 
 
 def refine_response(config_file, data_file, model_file, *, output_dir,
-                    device=None, valid_file=None, energy_key="energy"):
+                    device=None, valid_file=None, energy_key="energy", response_file=None):
     """Opt-in frozen response L-BFGS. Read retention.xyz beside train.xyz.
 
     If absent, select at most 256 evenly spaced training frames, plus response
@@ -189,7 +189,7 @@ def refine_response(config_file, data_file, model_file, *, output_dir,
     Publish nep_final.txt only after full E/F/MF/torque and response gates pass.
     """
     from .train import (StreamDataStore, preprocess_structures, load_response_dataset,
-                        compute_max_neighbors)
+                        compute_max_neighbors, required_response_path)
     started = time.perf_counter()
     cfg = parse_nep_in(config_file)
     if int(os.environ.get("WORLD_SIZE", "1")) != 1:
@@ -205,7 +205,7 @@ def refine_response(config_file, data_file, model_file, *, output_dir,
         raise ValueError("response_refine requires an empty output_dir; never overwrites a prior run")
     valid_frames = read_xyz(valid_file, energy_key=energy_key, spin_mode=1) if valid_file else None
     response, valid_response = load_response_dataset(cfg, str(data_file), valid_frames,
-                                                      energy_key=energy_key)
+                                                      energy_key=energy_key, response_file=response_file)
     frames = read_xyz(str(data_file), energy_key=energy_key, spin_mode=1)
     if not frames:
         raise ValueError("Refinement requires nonempty train.xyz")
@@ -351,7 +351,7 @@ def refine_response(config_file, data_file, model_file, *, output_dir,
                   total_seconds=time.perf_counter()-started, derivative_cache_bytes=derivative_bytes,
                   model_sha256=digest(model_file), train_sha256=digest(data_file),
                   validation_sha256=digest(valid_file) if valid_file else None,
-                  response_sha256=digest(Path(data_file).parent/"response.xyz"),
+                  response_sha256=digest(required_response_path(data_file, response_file)),
                   config_sha256=digest(config_file), source_sha256=digest(__file__),
                   source_hashes={name:digest(Path(__file__).with_name(name)) for name in
                                  ("response_refine.py","response_training.py","contrast.py","model.py","data.py","train.py")},
