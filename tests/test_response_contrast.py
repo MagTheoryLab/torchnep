@@ -399,3 +399,201 @@ def test_explicit_response_file_with_phase_energy(tmp_path):
               use_compile=False, restart=False, response_file=str(sidecar))
     saved = torch.load(out / "checkpoint.pt", weights_only=False)
     assert saved["valid_info"]["response"]["path"] == str(sidecar.resolve())
+
+
+def test_huber_profile_scale_parity_and_reference_invariance():
+    from torchnep.contrast import profile_residual
+
+    scale = 0.02
+    small = torch.tensor([-0.015, 0.0, 0.01, 0.02], dtype=torch.double)
+    large = torch.tensor([-0.10, 0.01, 0.05, -0.02], dtype=torch.double)
+    huge_ref = torch.tensor([20.0, -50.0, 100.0, -10.0], dtype=torch.double)
+    zero_ref = torch.zeros_like(small)
+
+    # Small errors (|e| <= scale) match vector loss identically regardless of reference size.
+    for ref in (zero_ref, huge_ref):
+        r_huber = profile_residual(small, ref, scale, "huber", 0.0)
+        r_vec = profile_residual(small, ref, scale, "vector", 0.0)
+        torch.testing.assert_close(r_huber.square().sum(), r_vec.square().sum())
+        torch.testing.assert_close(r_huber, r_vec)
+
+    # Large errors (|e| > scale) grow linearly as (2*|e|/scale - 1) / n, independent of reference.
+    r_zero = profile_residual(large, zero_ref, scale, "huber", 0.0)
+    r_huge = profile_residual(large, huge_ref, scale, "huber", 0.0)
+    torch.testing.assert_close(r_zero, r_huge)
+    x = large.abs() / scale
+    expected = torch.where(x <= 1.0, x.square(), 2.0 * x - 1.0).mean()
+    torch.testing.assert_close(r_huge.square().sum(), expected)
+
+    # Bounded gradient in the linear tail and C1 continuity across |e| == scale.
+    e_tail = torch.tensor([0.08, -0.25], dtype=torch.double, requires_grad=True)
+    loss_tail = profile_residual(e_tail, huge_ref[:2], scale, "huber", 0.0).square().sum()
+    (g_tail,) = torch.autograd.grad(loss_tail, e_tail)
+    torch.testing.assert_close(g_tail, torch.tensor([1.0, -1.0], dtype=torch.double) / scale)
+
+    eps = 1e-7
+    for sign in (-1.0, 1.0):
+        e_in = torch.tensor([sign * (scale - eps)], dtype=torch.double, requires_grad=True)
+        e_out = torch.tensor([sign * (scale + eps)], dtype=torch.double, requires_grad=True)
+        l_in = profile_residual(e_in, huge_ref[:1], scale, "huber", 0.0).square().sum()
+        l_out = profile_residual(e_out, huge_ref[:1], scale, "huber", 0.0).square().sum()
+        (g_in,) = torch.autograd.grad(l_in, e_in)
+        (g_out,) = torch.autograd.grad(l_out, e_out)
+        torch.testing.assert_close(l_in, l_out, rtol=1e-4, atol=1e-6)
+        torch.testing.assert_close(g_in, g_out, rtol=1e-4, atol=1e-4)
+
+    # Finite derivative at zero and full gradcheck across regimes.
+    e_zero = torch.zeros(3, dtype=torch.double, requires_grad=True)
+    l_zero = profile_residual(e_zero, huge_ref[:3], scale, "huber", 0.0).square().sum()
+    (g_zero,) = torch.autograd.grad(l_zero, e_zero)
+    torch.testing.assert_close(g_zero, torch.zeros_like(e_zero))
+    e_mix = torch.tensor([-0.05, 0.0, 0.005, 0.04], dtype=torch.double, requires_grad=True)
+    assert torch.autograd.gradcheck(
+        lambda e: profile_residual(e, huge_ref, scale, "huber", 0.0), (e_mix,)
+    )
+
+
+def test_mforce_and_mforce_site_contrasts_and_training(tmp_path):
+    spin_a = np.array([[0.0, 0.0, 2.0], [0.0, 0.0, -2.0], [0.0, 0.0, 0.0]])
+    spin_b = np.array([[0.2, 0.0, 1.99], [-0.2, 0.0, -1.99], [0.0, 0.0, 0.0]])
+    pos = np.array([[0.0, 0.0, 0.0], [1.5, 0.0, 0.0], [0.75, 1.0, 0.0]])
+    mf_a = np.array([[0.3, -0.1, 0.0], [-0.2, 0.4, 0.0], [0.0, 0.0, 0.0]])
+    mf_b = np.array([[0.5, 0.2, 0.0], [-0.6, 0.1, 0.0], [0.0, 0.0, 0.0]])
+    base = dict(natoms=3, species=["Fe", "Fe", "O"], positions=pos, cell=np.eye(3) * 5.0)
+
+    # 1. Active-species unprojected mforce pair contrast excludes inactive O atom.
+    pair_mf = [
+        dict(base, response_probe="contrast", response_group="mf-diff",
+             response_observable="mforce", response_scale=0.5, response_coefficient=-1.0,
+             spins=spin_a, mforces=mf_a),
+        dict(base, response_probe="contrast", response_group="mf-diff",
+             response_observable="mforce", response_scale=0.5, response_coefficient=1.0,
+             spins=spin_b, mforces=mf_b),
+    ]
+    sel_pair = select_contrasts(pair_mf, active_species=["Fe"])
+    b_pair = dict(
+        contrasts=[(f["contrast_spec"], 3) for f in sel_pair],
+        mforces=torch.tensor(np.concatenate([mf_a, mf_b]), dtype=torch.double),
+    )
+    res_pair = contrast_residual(dict(mforces=torch.zeros_like(b_pair["mforces"])), b_pair)
+    want_pair = -torch.tensor((mf_b[:2] - mf_a[:2]).reshape(-1), dtype=torch.double) / (0.5 * 6**0.5)
+    torch.testing.assert_close(res_pair, want_pair)
+
+    # 2. Multi-frame mforce with per-frame rotating response_mode (e.g. corner tangents).
+    mode_a = np.array([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 0.0]])
+    mode_b = np.array([[0.0, 1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 0.0]])
+    rot_mf = [
+        dict(pair_mf[0], response_group="mf-rot", response_mode=mode_a),
+        dict(pair_mf[1], response_group="mf-rot", response_mode=mode_b),
+    ]
+    sel_rot = select_contrasts(rot_mf, active_species=["Fe"])
+    b_rot = dict(
+        contrasts=[(f["contrast_spec"], 3) for f in sel_rot],
+        mforces=torch.tensor(np.concatenate([mf_a, mf_b]), dtype=torch.double),
+    )
+    pred_mf = (2.0 * b_rot["mforces"]).detach().requires_grad_()
+    res_rot = contrast_residual(dict(mforces=pred_mf), b_rot)
+    want_rot = torch.tensor([(np.sum(mf_b * mode_b) - np.sum(mf_a * mode_a)) / 0.5], dtype=torch.double)
+    torch.testing.assert_close(res_rot, want_rot)
+    assert torch.autograd.gradcheck(lambda m: contrast_residual(dict(mforces=m), b_rot), (pred_mf,))
+
+    # 3. Single-frame mforce slope & mforce_site per-site tangential projections in Huber profiles.
+    single_slope = [
+        dict(base, response_probe="contrast", response_group="slope-a",
+             response_profile="slopes", response_profile_kind="huber",
+             response_observable="mforce", response_scale=0.2, response_coefficient=-1.0,
+             response_mode=mode_a, spins=spin_a, mforces=mf_a),
+        dict(base, response_probe="contrast", response_group="slope-b",
+             response_profile="slopes", response_profile_kind="huber",
+             response_observable="mforce", response_scale=0.2, response_coefficient=-1.0,
+             response_mode=mode_b, spins=spin_b, mforces=mf_b),
+    ]
+    sel_slope = select_contrasts(single_slope, active_species=["Fe"])
+    b_slope = dict(
+        contrasts=[(f["contrast_spec"], 3) for f in sel_slope],
+        mforces=torch.tensor(np.concatenate([mf_a, mf_b]), dtype=torch.double),
+    )
+    pred_s = (1.1 * b_slope["mforces"]).detach().requires_grad_()
+    res_s = contrast_residual(dict(mforces=pred_s), b_slope)
+    raw_errs = torch.tensor([-0.1 * np.sum(mf_a * mode_a), -0.1 * np.sum(mf_b * mode_b)], dtype=torch.double)
+    # Both errors have |e| <= 0.2, so Huber matches vector exactly.
+    torch.testing.assert_close(res_s.square().sum(), (raw_errs / 0.2).square().mean())
+    assert torch.autograd.gradcheck(lambda m: contrast_residual(dict(mforces=m), b_slope), (pred_s,))
+
+    site_frame = [
+        dict(base, response_probe="contrast", response_group="wall-sites",
+             response_profile="wall-prof", response_profile_kind="huber",
+             response_observable="mforce_site", response_scale=1.0, response_coefficient=1.0,
+             response_mode=mode_a, spins=spin_a, mforces=mf_a),
+    ]
+    sel_site = select_contrasts(site_frame, active_species=["Fe"])
+    b_site = dict(
+        contrasts=[(f["contrast_spec"], 3) for f in sel_site],
+        mforces=torch.tensor(mf_a, dtype=torch.double),
+    )
+    pred_site = torch.zeros_like(b_site["mforces"]).requires_grad_()
+    res_site = contrast_residual(dict(mforces=pred_site), b_site)
+    want_site = -torch.tensor([mf_a[0, 0], mf_a[1, 1]], dtype=torch.double) / 2**0.5
+    torch.testing.assert_close(res_site, want_site)
+    assert torch.autograd.gradcheck(lambda m: contrast_residual(dict(mforces=m), b_site), (pred_site,))
+
+    # 4. Validation checks for mforce / mforce_site.
+    with pytest.raises(ValueError, match="requires response_mode"):
+        select_contrasts([dict(base, response_probe="contrast", response_group="bad",
+                               response_observable="mforce_site", response_scale=1.0,
+                               response_coefficient=1.0, spins=spin_a, mforces=mf_a)])
+    with pytest.raises(ValueError, match="inconsistent mforce_site mask"):
+        mode_mismatch = np.array([[1.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 1.0]])
+        select_contrasts([
+            dict(site_frame[0], response_coefficient=-1.0),
+            dict(site_frame[0], response_coefficient=1.0, response_mode=mode_mismatch),
+        ])
+    with pytest.raises(ValueError, match="nonzero finite"):
+        select_contrasts([dict(site_frame[0], response_coefficient=0.0)])
+    with pytest.raises(ValueError, match="summing to zero"):
+        select_contrasts([dict(pair_mf[0], response_coefficient=1.0), pair_mf[1]])
+    with pytest.raises(ValueError, match="magnetic sites"):
+        select_contrasts(pair_mf, active_species=["Co"])
+
+    # 5. End-to-end training smoke test with mforce + mforce_site + huber in response.xyz.
+    config, xyz = write_contrast_case(tmp_path)
+    lines = (tmp_path / "response.xyz").read_text().splitlines()
+    # Grab two frames from the force contrast (which already include mforce columns).
+    f0 = lines[10:15].copy()
+    f1 = lines[15:20].copy()
+    extra_blocks = []
+    for grp, obs, prof, block_list in (
+        ("g-mforce", "mforce", "p-mf", [(f0, -1), (f1, 1)]),
+        ("g-mforce-site", "mforce_site", "p-mfs", [(f0, 1)]),
+    ):
+        for blk, coeff in block_list:
+            b = blk.copy()
+            b[1] = (
+                b[1]
+                .replace("response_group=g-force", f"response_group={grp}")
+                .replace("response_observable=force", f"response_observable={obs}")
+                .replace(f"response_coefficient=-1", f"response_coefficient={coeff}")
+                .replace(f"response_coefficient=1", f"response_coefficient={coeff}")
+                + f" response_profile={prof} response_profile_kind=huber"
+            )
+            if obs == "mforce_site":
+                b[1] = b[1].replace(":mforce:R:3", ":mforce:R:3:response_mode:R:3")
+                for row_i in range(2, len(b)):
+                    vec = " 1 0 0" if row_i == 2 else " 0 0 0"
+                    b[row_i] = b[row_i] + vec
+            extra_blocks.extend(b)
+    (tmp_path / "response.xyz").write_text("\n".join(lines + extra_blocks) + "\n")
+    out = tmp_path / "out_mf"
+    train_nep(
+        str(config),
+        str(xyz),
+        output_dir=str(out),
+        precision="float64",
+        device="cpu",
+        use_compile=False,
+        restart=False,
+        run_seed=11,
+        checkpoint_interval=1,
+        prediction_interval=0,
+    )
+    assert (out / "nep_final.txt").exists()

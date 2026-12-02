@@ -349,7 +349,9 @@ def response_from_store(model, batch, store, backend, create_graph=True):
     batch = dict(batch)
     target = getattr(store, "response_target", "mforce")
     kinds = {s[1] for s, _ in batch["contrasts"]} if target == "contrast" else set()
-    batch["need_mforce"] = target in ("mforce", "both") or "torque_slope" in kinds
+    batch["need_mforce"] = target in ("mforce", "both") or bool(
+        kinds & {"mforce", "mforce_site", "torque_slope"}
+    )
     batch["need_tau"] = False
     result = model.compute_properties_cached(
         batch, need_forces="force" in kinds, need_virial="pressure" in kinds, backend=backend,

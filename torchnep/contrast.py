@@ -56,9 +56,19 @@ def select_contrasts(frames, active_species=None):
         phase_energy = kind == "phase_energy"
         if phase_energy:
             kind = "energy"
-        label = {"energy": "energy", "force": "forces", "pressure": "virial", "torque_slope": "mforces"}.get(kind)
+        label = {
+            "energy": "energy",
+            "force": "forces",
+            "mforce": "mforces",
+            "mforce_site": "mforces",
+            "pressure": "virial",
+            "torque_slope": "mforces",
+        }.get(kind)
         if label is None:
-            raise ValueError(f"{group}: expected energy, phase_energy, force, pressure or torque_slope observable")
+            raise ValueError(
+                f"{group}: expected energy, phase_energy, force, mforce, "
+                "mforce_site, pressure or torque_slope observable"
+            )
         scale = float(first.get("response_scale", np.nan))
         weights = np.array(
             [float(f.get("response_coefficient", np.nan)) for f in members]
@@ -75,7 +85,11 @@ def select_contrasts(frames, active_species=None):
             weights = expected
         if not np.isfinite(scale) or scale <= 0:
             raise ValueError(f"{group}: response_scale must be positive and finite")
-        if (
+        single_mforce = kind in ("mforce", "mforce_site") and len(members) == 1
+        if single_mforce:
+            if not np.isfinite(weights).all() or np.any(weights == 0):
+                raise ValueError(f"{group}: require nonzero finite coefficient")
+        elif (
             len(members) < 2
             or not np.isfinite(weights).all()
             or np.any(weights == 0)
@@ -89,17 +103,19 @@ def select_contrasts(frames, active_species=None):
             raise ValueError(f"{group}: phase_energy requires two frames with identical species counts")
         mode = first.get("response_mode")
         tensor = first.get("response_tensor")
-        if (mode is not None and kind != "force") or (
+        if (mode is not None and kind not in ("force", "mforce", "mforce_site")) or (
             tensor is not None and kind != "pressure"
         ):
             raise ValueError(f"{group}: projection and observable do not match")
+        if kind == "mforce_site" and mode is None:
+            raise ValueError(f"{group}: mforce_site requires response_mode")
         basis = first.get("response_exclude_basis")
-        if basis is not None and (kind != "force" or mode is not None):
-            raise ValueError(f"{group}: excluded modes require unprojected forces")
+        if basis is not None and (kind not in ("force", "mforce") or mode is not None):
+            raise ValueError(f"{group}: excluded modes require unprojected forces or mforces")
         proj = mode if mode is not None else tensor
         if proj is not None:
             proj = np.asarray(proj, dtype=np.float64)
-            shape = (first["natoms"], 3) if kind == "force" else (3, 3)
+            shape = (first["natoms"], 3) if kind in ("force", "mforce", "mforce_site") else (3, 3)
             if proj.shape != shape or not np.isfinite(proj).all() or not np.any(proj):
                 raise ValueError(f"{group}: invalid projection")
             if kind == "pressure" and not np.allclose(proj, proj.T, rtol=0, atol=1e-12):
@@ -120,7 +136,7 @@ def select_contrasts(frames, active_species=None):
             )
         for indices in geometries.values():
             local_weights = weights[indices]
-            if abs(local_weights.sum()) > 1e-12 * abs(local_weights).sum():
+            if not single_mforce and abs(local_weights.sum()) > 1e-12 * abs(local_weights).sum():
                 raise ValueError(
                     f"{group}: coefficients must cancel within each geometry"
                 )
@@ -152,21 +168,53 @@ def select_contrasts(frames, active_species=None):
             proj = np.flatnonzero(active)
             if not len(proj):
                 raise ValueError(f"{group}: torque_slope requires magnetic sites")
+        elif kind == "mforce" and proj is None and active_species is not None:
+            active = np.isin(first["species"], list(active_species))
+            proj = np.flatnonzero(active)
+            if not len(proj):
+                raise ValueError(f"{group}: mforce requires magnetic sites")
+        site_idx = None
+        if kind == "mforce_site":
+            site_idx = np.flatnonzero(np.any(proj != 0, axis=1))
         for i, f in enumerate(members):
             if not phase_energy and tuple(f["species"]) != tuple(first["species"]):
                 raise ValueError(f"{group}: inconsistent atom ordering")
+            eq_keys = (
+                ("response_tensor", "response_exclude_basis")
+                if kind in ("mforce", "mforce_site")
+                else ("response_tensor", "response_mode", "response_exclude_basis")
+            )
             if (
                 f.get("response_observable") != first.get("response_observable")
                 or float(f.get("response_scale", np.nan)) != scale
-                or any(
-                    not np.array_equal(f.get(k), first.get(k))
-                    for k in ("response_tensor", "response_mode", "response_exclude_basis")
-                )
+                or any(not np.array_equal(f.get(k), first.get(k)) for k in eq_keys)
+                or (kind in ("mforce", "mforce_site")
+                    and (f.get("response_mode") is None) != (mode is None))
             ):
                 raise ValueError(
                     f"{group}: inconsistent observable, projection or scale"
                 )
-            shape = {"energy": (), "force": (f["natoms"], 3), "torque_slope": (f["natoms"], 3)}.get(kind)
+            member_proj = proj
+            if kind in ("mforce", "mforce_site") and mode is not None:
+                member_mode = np.asarray(f["response_mode"], dtype=np.float64)
+                if (member_mode.shape != (first["natoms"], 3)
+                        or not np.isfinite(member_mode).all()
+                        or not np.any(member_mode)):
+                    raise ValueError(f"{group}: invalid projection")
+                if kind == "mforce_site":
+                    member_sites = np.flatnonzero(np.any(member_mode != 0, axis=1))
+                    if not np.array_equal(member_sites, site_idx):
+                        raise ValueError(f"{group}: inconsistent mforce_site mask")
+                    member_proj = (site_idx, member_mode[site_idx])
+                else:
+                    member_proj = member_mode
+            shape = {
+                "energy": (),
+                "force": (f["natoms"], 3),
+                "mforce": (f["natoms"], 3),
+                "mforce_site": (f["natoms"], 3),
+                "torque_slope": (f["natoms"], 3),
+            }.get(kind)
             if (
                 label not in f
                 or not np.isfinite(f[label]).all()
@@ -185,7 +233,7 @@ def select_contrasts(frames, active_species=None):
                 or not np.isfinite(f["spins"]).all()
             ):
                 raise ValueError(f"{group}: invalid spins")
-            spec = (group, kind, weights[i], scale, proj, len(members))
+            spec = (group, kind, weights[i], scale, member_proj, len(members))
             profile = f.get("response_profile")
             if profile is None:
                 selected.append(
@@ -214,13 +262,15 @@ def profile_residual(error, reference, scale, kind, tolerance):
     """Distance to the allowed positive rescalings, in physical residual units.
 
     Curves separate their level and centered shape. Vectors keep their physical
-    zero. A vanishing reference has no gain freedom. With zero tolerance this
-    is exactly the original scaled component residual.
+    zero. Huber uses ``scale`` directly as the transition threshold, matching
+    ``vector`` ((error/scale)^2 / n) for |error| <= scale and growing linearly
+    as (2*|error|/scale - 1) / n beyond ``scale``. A vanishing reference has no
+    gain freedom. With zero tolerance this is exactly the original scaled
+    component residual.
     """
     n = error.numel()
     if kind == "huber":
-        denom = (reference.square().mean() + scale**2).sqrt()
-        return _huber_residual(error.reshape(-1) / denom) / n**0.5
+        return (2.0**0.5) * _huber_residual(error.reshape(-1) / scale) / n**0.5
     if kind == "calibrated":
         ref = reference.reshape(-1)
         denom = torch.hypot(ref, torch.full_like(ref, scale))
@@ -266,6 +316,21 @@ def contrast_residual(result, batch):
             pred, ref = result["Etot"][i], batch["energy"][i]
         elif kind == "force":
             pred, ref = result["forces"][block], batch["forces"][block]
+        elif kind == "mforce":
+            pred, ref = result["mforces"][block], batch["mforces"][block]
+            if projection is not None and projection.ndim == 2:
+                proj = torch.as_tensor(projection, dtype=pred.dtype, device=pred.device)
+                pred, ref = (pred * proj).sum(), (ref * proj).sum()
+                projection = None
+            elif projection is not None and projection.ndim == 1:
+                pred, ref = pred[projection], ref[projection]
+                projection = None
+        elif kind == "mforce_site":
+            site_idx, site_mode = projection
+            proj = torch.as_tensor(site_mode, dtype=result["mforces"].dtype, device=result["mforces"].device)
+            pred = (result["mforces"][block][site_idx] * proj).sum(-1)
+            ref = (batch["mforces"][block][site_idx] * proj).sum(-1)
+            projection = None
         elif kind == "torque_slope":
             spins = batch["spins"][block][projection]
             pred = torch.linalg.cross(spins, result["mforces"][block][projection])
