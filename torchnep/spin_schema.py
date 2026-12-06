@@ -364,7 +364,7 @@ def read_nep_model(path):
     return config, blocks, baseline
 
 
-def load_nep_weights(model, path):
+def load_nep_weights(model, path, *, allow_spin_wall_mismatch=False):
     config, blocks, baseline = read_nep_model(path)
     expected = {
         'num_types': model.num_types, 'type_names': model.type_names,
@@ -378,8 +378,9 @@ def load_nep_weights(model, path):
     if model.spin_mode:
         expected.update(spin_version=1, spin_compress=model.spin_compress,
                         spin_l_max=model.spin_l_max, spin_order=model.spin_order,
-                        spin_soc=model.spin_soc, spin_cutoff_by_type=model.spin_cutoff_by_type,
-                        _spin_wall_groups=model._spin_wall_groups)
+                        spin_soc=model.spin_soc, spin_cutoff_by_type=model.spin_cutoff_by_type)
+        if not allow_spin_wall_mismatch:
+            expected['_spin_wall_groups'] = model._spin_wall_groups
         file_types = config.get('spin_type', model.type_names)
         expected_types = [name for i, name in enumerate(model.type_names) if model.spin_dof_type_active[i]]
         if set(file_types) != set(expected_types):

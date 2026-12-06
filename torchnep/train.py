@@ -1569,15 +1569,36 @@ def _restore_scheduler_state(info, lr_scheduler, stage2_scheduler):
         ) from error
 
 
+def _finetune_architecture_signature(signature):
+    """Strip additive spin_wall overlay from a checkpoint architecture signature.
+
+    ``spin_wall`` has no trainable parameters or tensor-shape impact, so
+    ``finetune_from`` may re-resolve ``spin_wall auto`` on a new dataset or
+    update wall bounds/stiffnesses while keeping strict checks on every
+    descriptor and network architecture field.
+    """
+    if not isinstance(signature, dict):
+        return signature
+    spin = signature.get("spin")
+    if not isinstance(spin, dict) or "spin_wall" not in spin:
+        return signature
+    stripped = dict(signature)
+    stripped_spin = dict(spin)
+    stripped_spin.pop("spin_wall", None)
+    stripped["spin"] = stripped_spin
+    return stripped
+
+
 def _load_finetune_weights(target, path, device):
-    """Load fine-tune weights with the same semantic gate as resume."""
+    """Load fine-tune weights, allowing additive spin_wall updates across runs."""
     if not path.endswith(".pt"):
-        target.load_weights_from_nep_txt(path)
+        target.load_weights_from_nep_txt(path, allow_spin_wall_mismatch=True)
         return
     payload = torch.load(path, map_location=device, weights_only=False)
     if "model_state" not in payload or "model_signature" not in payload:
         raise ValueError(".pt weights require model_state and model_signature")
-    if payload["model_signature"] != target.architecture_signature():
+    if (_finetune_architecture_signature(payload["model_signature"])
+            != _finetune_architecture_signature(target.architecture_signature())):
         raise ValueError("fine-tune architecture does not match the current config")
     state = payload["model_state"]
     target.load_state_dict(state, strict=True)

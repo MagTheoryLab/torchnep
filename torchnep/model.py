@@ -827,7 +827,7 @@ class NEPModel(nn.Module):
                 result["virial"] = virial
         return result
 
-    def load_weights_from_nep_txt(self, path: str):
+    def load_weights_from_nep_txt(self, path: str, *, allow_spin_wall_mismatch: bool = False):
         """Load trainable weights from a GPUMD nep.txt file into this model.
 
         The model architecture (num_types, neuron, n_max, basis_size, l_max)
@@ -840,7 +840,7 @@ class NEPModel(nn.Module):
             model.load_weights_from_nep_txt("pretrained/nep.txt")
             # then call train_nep(..., finetune_from="pretrained/nep.txt")
         """
-        load_nep_weights(self, path)
+        load_nep_weights(self, path, allow_spin_wall_mismatch=allow_spin_wall_mismatch)
 
     def save_nep_txt(self, path: str, max_NN_radial: int,
                      max_NN_angular: int):

@@ -312,6 +312,65 @@ def test_spin_wall_checkpoint_resume(tmp_path):
         run(True)
 
 
+@pytest.mark.parametrize("source_name", ["checkpoint.pt", "nep_final.txt"])
+def test_spin_wall_finetune_allows_wall_updates(tmp_path, source_name):
+    config, xyz, _ = _write_case(tmp_path)
+    base_text = config.read_text().replace("lambda_spin_response 0.1", "lambda_spin_response 0")
+    config.write_text(base_text + "spin_wall 0 0  auto 0.5 2\n")
+    base_out = tmp_path / "base"
+    train_nep(str(config), str(xyz), output_dir=str(base_out), device="cpu",
+              precision="float64", restart=False, prediction_interval=0, run_seed=7)
+
+    def wall_line(out_dir):
+        lines = [line for line in (out_dir / "nep_final.txt").read_text().splitlines()
+                 if line.startswith("spin_wall ")]
+        return lines[0] if lines else None
+
+    initial_wall = wall_line(base_out)
+    assert initial_wall is not None
+    source = str(base_out / source_name)
+
+    # Expanded dataset raises max Fe moment so spin_wall auto resolves to a larger bound.
+    rows = xyz.read_text().splitlines()
+    fields = rows[2].split()
+    fields[7:10] = ["3.5", "0", "0"]
+    rows[2] = " ".join(fields)
+    expanded_xyz = tmp_path / "expanded.xyz"
+    expanded_xyz.write_text("\n".join(rows) + "\n")
+
+    auto_out = tmp_path / "ft_auto"
+    train_nep(str(config), str(expanded_xyz), output_dir=str(auto_out), device="cpu",
+              precision="float64", restart=False, finetune_from=source,
+              prediction_interval=0, run_seed=11)
+    assert wall_line(auto_out) == "spin_wall 0 0 4 2"
+    assert wall_line(auto_out) != initial_wall
+
+    # Explicit wall disable (on -> off) and re-enable (off -> on) both work on finetune_from.
+    off_cfg = tmp_path / "off.in"
+    off_cfg.write_text(base_text)
+    off_out = tmp_path / "ft_off"
+    train_nep(str(off_cfg), str(xyz), output_dir=str(off_out), device="cpu",
+              precision="float64", restart=False, finetune_from=source,
+              prediction_interval=0, run_seed=13)
+    assert wall_line(off_out) is None
+
+    on_cfg = tmp_path / "on.in"
+    on_cfg.write_text(base_text + "spin_wall 0 0 4.2 10\n")
+    on_out = tmp_path / "ft_on"
+    train_nep(str(on_cfg), str(xyz), output_dir=str(on_out), device="cpu",
+              precision="float64", restart=False, finetune_from=str(off_out / source_name),
+              prediction_interval=0, run_seed=17)
+    assert [float(x) for x in wall_line(on_out).split()[1:]] == [0.0, 0.0, 4.2, 10.0]
+
+    # Real architecture mismatches must still be rejected on finetune_from.
+    bad_cfg = tmp_path / "bad.in"
+    bad_cfg.write_text(base_text.replace("neuron 4", "neuron 8") + "spin_wall 0 0 4.2 10\n")
+    with pytest.raises(ValueError, match="architecture|neuron"):
+        train_nep(str(bad_cfg), str(xyz), output_dir=str(tmp_path / "ft_bad"), device="cpu",
+                  precision="float64", restart=False, finetune_from=source,
+                  prediction_interval=0, run_seed=19)
+
+
 @pytest.mark.parametrize("streamed", [False, True])
 @pytest.mark.parametrize("auto_wall,use_gpumd_qscaler", [(False, False), (True, False), (True, True)])
 def test_two_rank_spin_q_scaler_excludes_padding(tmp_path, streamed, auto_wall, use_gpumd_qscaler):
