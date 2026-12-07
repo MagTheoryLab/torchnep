@@ -611,7 +611,8 @@ def train_nep_sharded(
         pad = n_local * world_size - n_total
         real_flags = [True] * n_total
         if pad:
-            global_perm = global_perm + global_perm[:pad]
+            global_perm.extend(
+                global_perm[index % n_total] for index in range(pad))
             real_flags.extend([False] * pad)
         local_global_idx = global_perm[rank * n_local : (rank + 1) * n_local]
         local_real_flags = real_flags[rank * n_local : (rank + 1) * n_local]
@@ -818,15 +819,25 @@ def train_nep_sharded(
         pad = n_local * world_size - n_total
         real_flags = [True] * n_total
         if pad:
-            global_perm = global_perm + global_perm[:pad]
+            global_perm.extend(
+                global_perm[index % n_total] for index in range(pad))
             real_flags.extend([False] * pad)
         local_global_idx = global_perm[rank * n_local : (rank + 1) * n_local]
         local_real_flags = real_flags[rank * n_local : (rank + 1) * n_local]
         local_frames = [frames[i] for i in local_global_idx]
     pad_note = (f", {pad} frame(s) duplicated for even split"
                 if pad else "")
+    steps_per_epoch = (len(local_frames) + batch_size - 1) // batch_size
+    global_batch = batch_size * world_size
     _log(f"  sharded across {world_size} ranks: "
          f"{len(local_frames)} frames per rank{pad_note}")
+    _log(f"  effective batch: {batch_size}/rank x {world_size} ranks = "
+         f"{global_batch} global ({steps_per_epoch} step(s)/epoch)")
+    if world_size > 1 and steps_per_epoch < 32:
+        _log(f"  NOTE: `batch {batch_size}` is per rank (global batch "
+             f"{global_batch}), giving only {steps_per_epoch} optimizer "
+             f"step(s)/epoch; consider lowering `batch` or increasing "
+             f"`epoch` if training under-converges.")
 
     t0 = time.time()
     np_dtype = np.float64 if precision == "float64" else np.float32
@@ -964,7 +975,7 @@ def train_nep_sharded(
         valid_has_mforces = bool(vcounts_t[7].item() > 0)
         valid_has_tau = bool(vcounts_t[8].item() > 0)
         valid_coverage = (
-            f"  validation coverage (global, incl. padding): "
+            f"  validation coverage (global): "
             f"{gv_ne} E / {gv_nf} F / {gv_nv} V")
         if orig_config.get("spin_mode", 0):
             valid_coverage += f" / {gv_nm} M / {gv_nt} T"

@@ -208,3 +208,45 @@ def test_sharded_run_reproducible(tmp_path):
     a, b = tmp_path / "out_a", tmp_path / "out_b"
     assert (a / "loss.out").read_text() == (b / "loss.out").read_text()
     assert (a / "nep_final.txt").read_text() == (b / "nep_final.txt").read_text()
+    log_text = (a / "output.log").read_text()
+    assert "effective batch: 4/rank x 2 ranks = 8 global (2 step(s)/epoch)" in log_text
+    assert "NOTE: `batch 4` is per rank" in log_text
+
+
+@pytest.mark.parametrize("stream_threshold", ["0", str(2**40)])
+def test_sharded_fewer_frames_than_ranks(tmp_path, stream_threshold):
+    """DDP padding wraps modulo n_total when n_total < world_size (both paths)."""
+    import os
+    import shutil
+    import subprocess
+    if os.environ.get("TORCHNEP_TEST_DDP") != "1":
+        pytest.skip("DDP test is local-only (set TORCHNEP_TEST_DDP=1)")
+    torchrun = shutil.which("torchrun")
+    if torchrun is None:
+        pytest.skip("torchrun not on PATH")
+
+    nepin = tmp_path / "nep.in"
+    nepin.write_text(NEP_IN + "epoch 2\nbatch 2\n")
+    raw = PBTE.read_text().splitlines()
+    na = int(raw[0].strip())
+    xyz = tmp_path / "train.xyz"
+    # Only 1 frame across 3 ranks -> pad = 2 > n_total = 1.
+    xyz.write_text("\n".join(raw[:na + 2]) + "\n")
+    runner = tmp_path / "runner.py"
+    runner.write_text(_SHARDED_RUNNER)
+
+    root = str(DATA_DIR.parent.parent)
+    out_dir = tmp_path / "out"
+    env = dict(os.environ, CUDA_VISIBLE_DEVICES="",
+               TORCHNEP_STREAM_THRESHOLD=stream_threshold,
+               PYTHONPATH=root + os.pathsep + os.environ.get("PYTHONPATH", ""))
+    r = subprocess.run(
+        [torchrun, "--standalone", "--nproc_per_node=3", str(runner),
+         str(nepin), str(xyz), str(out_dir)],
+        capture_output=True, text=True, env=env, timeout=600)
+    assert r.returncode == 0, r.stderr[-2000:]
+    log_text = (out_dir / "output.log").read_text()
+    assert "coverage (global): 1 E / 1 F / 0 V" in log_text
+    assert "effective batch: 2/rank x 3 ranks = 6 global (1 step(s)/epoch)" in log_text
+    energy = np.loadtxt(out_dir / "energy_train.out")
+    assert energy.ndim == 1 and energy.shape[0] == 2

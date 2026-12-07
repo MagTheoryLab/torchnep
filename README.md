@@ -229,7 +229,7 @@ CPU, higher lattice orders and compiled force tracing retain the tensor referenc
 | Parameter | Default | Description |
 |-----------|---------|-------------|
 | `epoch` | `600` | Total training epochs |
-| `batch` | `32` | Structures per gradient step |
+| `batch` | `32` | Structures per gradient step (per rank in DDP; global batch = `batch × world_size`) |
 | `lr` | `0.01` | Initial learning rate |
 | `stop_lr` | `1e-6` | Minimum learning rate (scheduler floor) |
 | `lambda_e` | `0.01` | Energy loss weight |
@@ -269,8 +269,7 @@ function (`train_nep` / `train_nep_sharded`):
 |---|---|---|
 | `device` | auto | `"cuda"` / `"xpu"` / `"mps"` / `"cpu"`; any other stream-based PyTorch accelerator should also work if passed explicitly |
 | `precision` | `"float32"` | dtype for training + store, `"float32"` or `"float64"` |
-| `backend` | `"auto"` | `"loop"`, `"bmm"`, or `"auto"` |
-| `use_autograd_forces` | `False` | autograd-through-rij; O/C spin models select the full autograd E/F/V/MF/Tau path automatically |
+| `use_autograd_forces` | `False` | Cached analytical derivatives for ordinary/spin models by default; `True` selects raw-coordinate autograd as a reference |
 | `use_swa` | `False` | maintain SWA-averaged model and save `nep_average.txt` |
 | `swa_start` | last 100 epochs | first epoch included in the SWA average |
 | `use_compile` | `None` | auto: compile on GPU, eager on CPU; `True`/`False` force it. Missing Triton/C++ toolchain degrades to eager with a log note |
@@ -353,7 +352,10 @@ energy per element from it. Spin fine-tuning inherits the source reference.
 Each rank keeps only `1/N` of the preprocessed structures in its GPU data
 store, so device data memory scales as `1/N`. The current implementation still
 parses the complete XYZ on every rank before releasing non-local host frames;
-peak host memory is therefore not yet `1/N`.
+peak host memory is therefore not yet `1/N`. Note that `batch` in `nep.in` is
+**per rank** (effective global batch = `batch × world_size`), so when scaling
+a single-GPU config to multiple GPUs, reduce `batch` (e.g., divide by `N`) or
+increase `epoch` to keep a comparable number of optimizer steps.
 
 ```python
 # run_train.py
