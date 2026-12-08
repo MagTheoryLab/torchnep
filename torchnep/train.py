@@ -180,8 +180,8 @@ def format_config_summary(config: dict) -> List[str]:
         lines.append(
             f"  {tag('spin_version'):10}  spin_version {mode} ({family})"
         )
-        lines.append(f"  {tag('spin_compress'):10}  spin_compress "
-                     f"{config['spin_compress']}")
+        lines.append(f"  {tag('spin_n_max'):10}  spin_n_max "
+                     f"{config['spin_n_max']}")
         lines.append(f"  {tag('spin_basis_size'):10}  spin_basis_size "
                      f"{config['spin_basis_size'][0]}")
         lines.append(f"  {tag('spin_l_max'):10}  spin_l_max  "
@@ -1172,9 +1172,7 @@ def _q_scaler_reference(model, gpumd_init):
     noise = np.float32(0.01) * draws[:c_sp.numel()].reshape(num_types, num_types, spin_c, spin_k)
     draws = draws[c_sp.numel():]
     c_sp_ref = torch.from_numpy(base[None, None, :, :] + noise).to(c_sp)
-    active = model.spin_dof_type_active
-    reference._pair_mask.copy_((active[:, None] | active[None, :])[:, :, None, None])
-    reference.c_spin.copy_(c_sp_ref * reference._pair_mask)
+    reference.c_spin.copy_(c_sp_ref)
     for param, scale in zip(projections, (0.2, 0.2)):
         values = draws[:param.numel()].reshape(param.shape) * np.float32(scale)
         param.copy_(torch.from_numpy(values))
@@ -1242,7 +1240,7 @@ def compute_q_scaler(model, data_store, batch_size=1000, backend="loop",
             q_spin = spin_descriptor(
                 rij_spin, batch["pair_i_spin"],
                 batch["pair_j_spin"], batch["spins"], batch["N"],
-                batch["atom_types"], c3, model.spin_dof_type_active,
+                batch["atom_types"], model.spin_dof_type_active,
             )
             q = torch.cat((q, q_spin), dim=-1)
         q_min = torch.min(q_min, q.min(0).values)

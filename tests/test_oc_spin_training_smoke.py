@@ -38,7 +38,7 @@ def _write_case(tmp_path):
         "l_max 2 0 0\n"
         "neuron 4\n"
         "model nep_spin\nspin_version 1\n"
-        "spin_compress 2\n"
+        "spin_n_max 1\n"
         "spin_l_max 2\n"
         "spin_order 3\n"
         "spin_soc 1\n"
@@ -175,19 +175,15 @@ def test_gpumd_spin_scaler_reference_matches_c516(tmp_path):
     config = tmp_path / "nep.in"
     config.write_text(
         "type 2 Fe Ni\ncutoff 4 4\nn_max 2 1\nbasis_size 1 2\nl_max 2 0 0\nneuron 3\n"
-        "model nep_spin\nspin_version 1\nspin_compress 2\nspin_l_max 1\nspin_order 2\nspin_soc 1\n"
+        "model nep_spin\nspin_version 1\nspin_n_max 1\nspin_l_max 1\nspin_order 2\nspin_soc 1\n"
         "spin_type Fe\n"
     )
     model = NEPModel(parse_nep_in(config))
     before = {name: value.clone() for name, value in model.state_dict().items()}
     c2, c3, spin = _q_scaler_reference(model, True)
-    # Non-magnetic pair (Ni-Ni) must be masked to exact zero in both model and GPUMD reference.
-    assert torch.equal(model.spin_descriptor.c_spin[1, 1], torch.zeros_like(model.spin_descriptor.c_spin[1, 1]))
-    assert torch.equal(spin.c_spin[1, 1], torch.zeros_like(spin.c_spin[1, 1]))
-    # Active pairs follow phys_dct (unit row norm + 0.01 perturbation) in GPUMD reference.
+    assert torch.count_nonzero(model.spin_descriptor.c_spin[1, 1]) > 0
     base = torch.from_numpy(spin_radial_dct_basis(2, 3, scale=1.0)).to(spin.c_spin)
-    for t1, t2 in ((0, 0), (0, 1), (1, 0)):
-        torch.testing.assert_close(spin.c_spin[t1, t2], base, rtol=0.1, atol=0.05)
+    torch.testing.assert_close(spin.c_spin, base.expand_as(spin.c_spin), rtol=0.1, atol=0.05)
     # c2 and c3 preserve exact GPUMD MT19937 draws (seed 12345678).
     expected_c2_c3 = torch.tensor([
         [0.9810794592, 1.0004912615, -0.0081331665],

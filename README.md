@@ -126,7 +126,8 @@ The `Properties=...` schema declares column layout. TorchNEP recognizes:
 | `model` | `nep` | `nep` or `nep_spin` |
 | `spin_version` | `1` | The sole supported magnetic descriptor/layout |
 | `spin_order` | `2` | Maximum primitive spin polynomial degree (`1`–`4`) |
-| `spin_compress` | `3` | Learned radial channels C (`1`–`9`) |
+| `spin_n_max` | `2` | Maximum magnetic radial channel index (`0`–`8`); C = `spin_n_max + 1` |
+| `spin_basis_size` | angular basis size | Maximum Chebyshev order of each magnetic radial channel (`0`–`12`) |
 | `spin_l_max` | `2` | Maximum tensor rank (`0`–`4`) |
 | `spin_cutoff` | radial cutoff | One value or one per element, each between 3 Å and the structural radial cutoff; pair cutoffs are arithmetic means |
 | `spin_soc` | `1` | Joint lattice/spin rotations (`1`) or independent rotations (`0`) |
@@ -201,7 +202,7 @@ model nep                 # or nep_spin, with spin_version 1
 
 Parameters are per-type ANN weights, shared bias, pair-first structural radial
 and angular coefficients, then (spin only) pair/channel/basis radial coefficients, path weights and center
-mix. New spin files carry `spin_radial independent`. Unmarked v1 files use the original shared angular contraction. Only the c516 named-block format is accepted. Older `nep4[_zbl]` and
+mix. Only the c516 named-block format is accepted. Older `nep4[_zbl]` and
 `nep4_spin2/3` text files are rejected. Experimental
 `spin_mode 2/3`, split DOF/environment masks, their weights and specialized CUDA
 experiments have been removed; those spin models require retraining.

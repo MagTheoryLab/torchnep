@@ -10,7 +10,7 @@ These rules apply to `model nep_spin / spin_version 1`, synchronized with GPUMD 
   magnetic forces, and torques must remain derivatives of that same energy.
 - Match GPUMD at zero spin: degree-zero geometric channels remain; all spin
   derivatives must be finite. Excluded `spin_type` inputs have zero effective spin.
-- Keep the public truncation surface narrow: `spin_compress`, `spin_l_max`,
+- Keep the public truncation surface narrow: `spin_n_max`, `spin_basis_size`, `spin_l_max`,
   `spin_order`, `spin_soc`, and `spin_cutoff`. Research block switches do not
   belong in `nep.in` or the serialized model format.
 - Train the complete configured O/C representation from the first epoch.
@@ -18,7 +18,7 @@ These rules apply to `model nep_spin / spin_version 1`, synchronized with GPUMD 
   curriculum-triggered scaler refresh. Reject every `spin_curriculum` input,
   including disabled spellings and disabled config dictionaries.
 - Spin scaling is `1/max(RMS, range, 1)`, without centering. Use independent radial coefficients per
-  ordered pair and spin channel. Mark new v1 exports with `spin_radial independent`.
+  ordered pair and spin channel.
 - Read and write ordinary and magnetic models only in the c516 named-block
   format. Do not add old-text readers, unsigned checkpoint fallbacks, default
   state injection, DDP-prefix rewriting, or retired schedule/cache migrations.

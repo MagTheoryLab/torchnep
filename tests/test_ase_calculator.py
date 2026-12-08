@@ -154,7 +154,7 @@ def test_spin_zbl_component_split_sums_to_total(tmp_path):
         "l_max": [2, 0, 0],
         "neuron": 4,
         "model": "nep_spin",
-        "spin_compress": 2,
+        "spin_n_max": 1,
         "spin_basis_size": [3, 0],
         "spin_l_max": [2, 0, 0],
         "spin_cutoff": [4.0, 4.0],

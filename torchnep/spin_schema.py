@@ -145,7 +145,7 @@ def spin_radial_dct_basis(num_channels, num_basis, scale=1.0):
 def normalize_spin_config(config, *, allow_wall_auto=True):
     config = dict(config)
     config.setdefault("_explicit", set(config))
-    retired = {"spin_descriptor", "spin_dof_type", "spin_env_type", "spin_curriculum",
+    retired = {"spin_compress", "spin_descriptor", "spin_dof_type", "spin_env_type", "spin_curriculum",
                "spin_wall_high", "spin_wall_low"} & config.keys()
     if retired or config.get("spin_mode", 0) not in (0, 1):
         raise ValueError("unsupported spin configuration; use model nep_spin, spin_version 1, spin_type")
@@ -155,7 +155,7 @@ def normalize_spin_config(config, *, allow_wall_auto=True):
     config["model"] = kind
     config["spin_mode"] = int(kind == "nep_spin")
     spin_keys = {
-        "spin_version", "spin_basis_size", "spin_compress", "spin_l_max",
+        "spin_version", "spin_basis_size", "spin_n_max", "spin_l_max",
         "spin_order", "spin_soc", "spin_cutoff", "spin_type",
         "spin_wall",
     }
@@ -169,7 +169,7 @@ def normalize_spin_config(config, *, allow_wall_auto=True):
         return config
     if config.setdefault("spin_version", 1) != 1:
         raise ValueError("only spin_version 1 is supported")
-    for key, default in (("spin_compress", 3), ("spin_l_max", [2, 0, 0]), ("spin_order", 2), ("spin_soc", 1)):
+    for key, default in (("spin_n_max", 2), ("spin_l_max", [2, 0, 0]), ("spin_order", 2), ("spin_soc", 1)):
         config.setdefault(key, default)
     lmax = config["spin_l_max"]
     if isinstance(lmax, int):
@@ -177,7 +177,7 @@ def normalize_spin_config(config, *, allow_wall_auto=True):
     if len(lmax) != 3 or lmax[1:] != [0, 0] or not 0 <= lmax[0] <= 4:
         raise ValueError("spin_l_max must be in [0, 4]")
     config["spin_l_max"] = lmax
-    for key, lo, hi in (("spin_compress", 1, 9), ("spin_order", 1, 4), ("spin_soc", 0, 1)):
+    for key, lo, hi in (("spin_n_max", 0, 8), ("spin_order", 1, 4), ("spin_soc", 0, 1)):
         value = config[key]
         if not isinstance(value, int) or not lo <= value <= hi:
             raise ValueError(f"{key} must be an integer in [{lo}, {hi}]")
@@ -328,8 +328,8 @@ def read_nep_model(path):
     required = {"format_version", "model", "cutoff", "n_max", "basis_size", "l_max", "ann"}
     spin = fields.get("model") == ["nep_spin"]
     if spin:
-        required |= {"spin_version", "spin_basis_size", "spin_l_max", "spin_compress", "spin_cutoff", "spin_order", "spin_soc", "spin_scaler", "energy_reference"}
-    optional = {"zbl", "energy_reference"} | ({"spin_type", "spin_wall", "spin_wall_low", "spin_wall_high", "spin_radial"} if spin else set())
+        required |= {"spin_version", "spin_basis_size", "spin_l_max", "spin_n_max", "spin_cutoff", "spin_order", "spin_soc", "spin_scaler", "energy_reference"}
+    optional = {"zbl", "energy_reference"} | ({"spin_type", "spin_wall", "spin_wall_low", "spin_wall_high"} if spin else set())
     if required - fields.keys() or fields.keys() - required - optional:
         raise ValueError("missing or unknown model metadata: " + str(sorted((required-fields.keys()) | (fields.keys()-required-optional))))
     if fields["format_version"] != ['1'] or fields["model"] not in (['nep'], ['nep_spin']):
@@ -337,7 +337,7 @@ def read_nep_model(path):
     if spin and (fields["spin_version"] != ['1'] or fields["spin_scaler"] != ['1']):
         raise ValueError("requires spin_version 1, spin_scaler 1")
     widths = {"cutoff": (4,), "n_max": (2,), "basis_size": (2,), "l_max": tuple(range(3,8)), "ann": (2,), }
-    for key in ("spin_basis_size", "spin_l_max", "spin_compress", "spin_order", "spin_soc"):
+    for key in ("spin_basis_size", "spin_l_max", "spin_n_max", "spin_order", "spin_soc"):
         if spin:
             widths[key] = (1,)
     if "energy_reference" in fields:
@@ -356,7 +356,7 @@ def read_nep_model(path):
                   l_max=list(map(int, fields['l_max'])), neuron=int(fields['ann'][0]))
     if int(fields['ann'][1]) != 0:
         raise ValueError("nep_spin requires one hidden ANN layer")
-    for key in ("spin_basis_size", "spin_l_max", "spin_compress", "spin_order", "spin_soc"):
+    for key in ("spin_basis_size", "spin_l_max", "spin_n_max", "spin_order", "spin_soc"):
         if spin:
             config[key] = int(fields[key][0])
     if spin:
@@ -364,10 +364,6 @@ def read_nep_model(path):
         config['spin_cutoff'] = list(map(float, fields['spin_cutoff']))
     if 'spin_type' in fields:
         config['spin_type'] = fields['spin_type']
-    if 'spin_radial' in fields:
-        if fields['spin_radial'] != ['independent']:
-            raise ValueError("unknown spin_radial layout")
-        config['_independent_spin_radial'] = True
     if 'spin_wall_low' in fields or 'spin_wall_high' in fields:
         if 'spin_wall' in fields:
             raise ValueError("mixed spin_wall model fields")
@@ -407,7 +403,7 @@ def load_nep_weights(model, path, *, allow_spin_wall_mismatch=False):
     }
     if model.spin_mode:
         expected.update(spin_version=1, spin_basis_size=model.spin_basis_size,
-                        spin_compress=model.spin_compress,
+                        spin_n_max=model.spin_n_max,
                         spin_l_max=model.spin_l_max, spin_order=model.spin_order,
                         spin_soc=model.spin_soc, spin_cutoff_by_type=model.spin_cutoff_by_type)
         if not allow_spin_wall_mismatch:
@@ -433,40 +429,15 @@ def load_nep_weights(model, path, *, allow_spin_wall_mismatch=False):
     spin_tensors = list(spin_projection_parameters(model))
     tensors = base_tensors + spin_tensors
     values = blocks['parameters']
-    indep_count = sum(t.numel() for t in tensors)
-    legacy_radial_count = (
-        (model.n_max_angular + 1) * model.spin_compress
-        if model.spin_mode else 0
-    )
-    legacy_count = (
-        indep_count - model.spin_descriptor.c_spin.numel() + legacy_radial_count
-        if model.spin_mode else -1
-    )
-    is_legacy = model.spin_mode and not config.get('_independent_spin_radial', False)
-    if is_legacy and model.spin_basis_size[0] != model.basis_size_angular:
-        raise ValueError("shared spin radial layout requires matching angular basis_size")
-    count = legacy_count if is_legacy else indep_count
+    count = sum(t.numel() for t in tensors)
     if values.size != count or blocks['q_scaler'].size != model.dim:
         raise ValueError('incorrect parameters or q_scaler block count')
-    if is_legacy:
-        offset = sum(t.numel() for t in base_tensors)
-        angular = values[offset-model.c_param_3.numel():offset].reshape(model.c_param_3.shape)
-        mix = values[offset:offset+legacy_radial_count].reshape(model.n_max_angular + 1, model.spin_compress)
-        radial = np.einsum("ijak,ac->ijck", angular, mix)
-        if not np.isfinite(radial).all() or np.any(np.abs(radial) > torch.finfo(model.spin_descriptor.c_spin.dtype).max):
-            raise ValueError("shared spin radial coefficients overflow the target dtype")
-        values = np.concatenate((values[:offset], radial.ravel(), values[offset+legacy_radial_count:]))
     with torch.no_grad():
         offset = 0
         for tensor in tensors:
             size = tensor.numel()
             tensor.copy_(torch.as_tensor(values[offset:offset+size].copy(), dtype=tensor.dtype, device=tensor.device).reshape(tensor.shape))
             offset += size
-        if model.spin_mode:
-            desc = model.spin_descriptor
-            active = model.spin_dof_type_active
-            active_pairs = active[:, None] | active[None, :]
-            desc._pair_mask.copy_((active_pairs | desc.c_spin.ne(0).any(dim=(-1, -2)))[:, :, None, None])
         model.q_scaler.copy_(torch.as_tensor(blocks['q_scaler'], dtype=model.q_scaler.dtype, device=model.q_scaler.device))
         model.energy_baseline.copy_(torch.as_tensor(baseline, dtype=model.energy_baseline.dtype, device=model.energy_baseline.device))
 
@@ -489,8 +460,8 @@ def save_nep_model(model, path, max_radial, max_angular):
             line += f' {model.zbl_typewise_factor:.17g}'
         lines.append(line)
     if model.spin_mode:
-        lines.extend(['spin_version 1', 'spin_radial independent', f'spin_basis_size {model.spin_basis_size[0]}',
-                      f'spin_l_max {model.spin_l_max[0]}', f'spin_compress {model.spin_compress}',
+        lines.extend(['spin_version 1', f'spin_basis_size {model.spin_basis_size[0]}',
+                      f'spin_l_max {model.spin_l_max[0]}', f'spin_n_max {model.spin_n_max}',
                       f'spin_order {model.spin_order}', f'spin_soc {model.spin_soc}', 'spin_scaler 1',
                       'spin_cutoff ' + ' '.join(map(str, model.spin_cutoff_by_type)),
                       'spin_type ' + ' '.join(name for i, name in enumerate(model.type_names) if model.spin_dof_type_active[i])])
@@ -505,7 +476,7 @@ def save_nep_model(model, path, max_radial, max_angular):
         tensors.append(model.c_param_3)
     if model.spin_mode:
         desc = model.spin_descriptor
-        tensors.extend((desc._effective_c_spin(), desc.weights, desc.center_mix))
+        tensors.extend((desc.c_spin, desc.weights, desc.center_mix))
     lines.append('@ parameters ' + str(sum(t.numel() for t in tensors)))
     for tensor in tensors:
         lines.extend(f'{value:.17g}' for value in tensor.detach().cpu().reshape(-1).tolist())

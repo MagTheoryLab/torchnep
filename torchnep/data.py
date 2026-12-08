@@ -450,14 +450,12 @@ def parse_nep_in(filename: str) -> Dict:
                 if len(parts) != 2:
                     raise ValueError("model requires one value")
                 params["model"] = parts[1]
-            elif key in ("spin_version", "spin_basis_size"):
+            elif key in ("spin_version", "spin_basis_size", "spin_n_max"):
                 if len(parts) != 2:
                     raise ValueError(f"{key} requires one value")
                 params[key] = int(parts[1])
             elif key in ("spin_mode", "spin_descriptor", "spin_dof_type", "spin_env_type"):
                 raise ValueError(f"{key} was removed; use model nep_spin, spin_version 1, spin_type")
-            elif key == "spin_compress":
-                params["spin_compress"] = int(parts[1])
             elif key == "spin_l_max":
                 if len(parts) != 2:
                     raise ValueError("spin_l_max requires one value")

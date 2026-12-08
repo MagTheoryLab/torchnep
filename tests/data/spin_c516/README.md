@@ -1,6 +1,6 @@
 # Independent c516 spin oracle fixtures
 
-Copied from GPUMD-MagTheoryLab `c516` at
+The FP64 reference labels come from GPUMD-MagTheoryLab `c516` at
 `fd358023c51239d7290d048928b3a0b298451993`,
 `tests_pytest/fixtures/nep_spin/{c3l2s2,c2l4s4,c1l0s1}.{nep,json}`.
 These are deliberate regression fixtures, not training outputs.
@@ -13,7 +13,7 @@ nonzero input moments on inactive Bi/O atoms. Energies and derivatives come
 from the same scalar energy.
 
 Upstream serializes the original parameter values but rounds parameters and
-scalers to FP32 before evaluating its JSON reference. We preserve both files
-verbatim and use `rtol=2e-6, atol=2e-7`; observed FP64 differences are below
+scalers to FP32 before evaluating its JSON reference. The models encode the equivalent independent radial functions per ordered pair with
+a zero-based `spin_n_max`. We compare predictions using `rtol=2e-6, atol=2e-7`; observed FP64 differences are below
 1.4e-7 across the twelve cases. These fixtures test inference, not the
 quality of trained magnetic extrapolation or GPU performance.

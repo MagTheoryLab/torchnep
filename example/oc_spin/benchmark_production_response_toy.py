@@ -210,7 +210,7 @@ def _write_config(path, epochs, lambda_m, stage2_lambda_m):
         "l_max 4 2 0\n"
         "neuron 16\n"
         "model nep_spin\nspin_version 1\n"
-        "spin_compress 2\n"
+        "spin_n_max 1\n"
         "spin_l_max 2\n"
         "spin_order 3\n"
         "spin_soc 1\n"
@@ -392,7 +392,7 @@ def _descriptor_health(calculator, frames):
     sectors = {}
     for key, offset, width, column, scalar in descriptor.sectors:
         start = scalar if scalar is not None else column
-        stop = column + descriptor.spin_compress
+        stop = column + descriptor.spin_n_max + 1
         sectors[str(key)] = {
             "raw": svd_health(raw[:, start:stop], labels=labels[start:stop]),
             "scaled": svd_health(scaled[:, start:stop], labels=labels[start:stop]),
@@ -480,7 +480,7 @@ def _finite_difference_health(calculator, frame, step=1.0e-5):
     sector_norms = {}
     previous = 0
     for key, offset, width, column, scalar in calculator.spin_descriptor.sectors:
-        stop = column + calculator.spin_compress
+        stop = column + calculator.spin_n_max + 1
         position_sector = position_jacobian.reshape(
             n_atoms, spin_dim, -1
         )[:, previous:stop]

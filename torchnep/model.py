@@ -91,7 +91,7 @@ class NEPModel(nn.Module):
         self.spin_version = 1 if self.spin_mode else None
         self.spin_order = config.get("spin_order", 2)
         self.spin_soc = config.get("spin_soc", 1)
-        self.spin_compress = config.get("spin_compress", 3)
+        self.spin_n_max = config.get("spin_n_max", 2)
         self.spin_basis_size = config.get("spin_basis_size", [self.basis_size_angular, 0])
         self.spin_l_max = config.get("spin_l_max", [2, 0, 0])
         self.spin_cutoff_by_type = config.get("spin_cutoff_by_type", [self.rc_radial]*self.num_types)
@@ -199,19 +199,14 @@ class NEPModel(nn.Module):
         self.spin_descriptor = None
         self.spin_dim = 0
         if self.spin_mode:
-            act = self.spin_dof_type_active.bool()
-            pair_mask = act[:, None] | act[None, :]
             self.spin_descriptor = MagneticPolynomialDescriptor(
-                spin_compress=self.spin_compress,
+                spin_n_max=self.spin_n_max,
                 spin_l_max=self.spin_l_max[0],
                 spin_order=self.spin_order,
                 spin_soc=bool(self.spin_soc),
                 basis_size_radial=self.spin_basis_size[0],
                 cutoff_radial=self.spin_cutoff[0],
-                n_max_angular=self.n_max_angular,
                 num_types=self.num_types,
-                pair_mask=pair_mask,
-                defer_c_spin_init=True,
             )
             self.spin_dim = self.spin_descriptor.dim
         self.dim = self.struct_dim + self.spin_dim
@@ -234,10 +229,6 @@ class NEPModel(nn.Module):
             FittingNet(self.dim, self.num_neurons)
             for _ in range(self.num_types)
         ])
-        # Finalize independent c_spin after structural c_param and fitting_nets
-        # so RNG order for shared parameters is preserved.
-        if self.spin_mode:
-            self.spin_descriptor.init_c_spin(scale=0.35)
         # One shared output bias (GPUMD convention: single common b1)
         self.b1 = nn.Parameter(torch.tensor(0.0))
 
@@ -289,9 +280,8 @@ class NEPModel(nn.Module):
         if self.spin_mode:
             signature["spin"] = {
                 "version": self.spin_version,
-                "radial": "independent",
                 "order": self.spin_order,
-                "compress": self.spin_compress,
+                "n_max": self.spin_n_max,
                 "l_max": self.spin_l_max[0],
                 "basis_size": self.spin_basis_size[0],
                 "cutoff": (
@@ -388,7 +378,7 @@ class NEPModel(nn.Module):
         )
         q_spin = self.spin_descriptor(
             descriptor_rij_spin, pi_spin, pj_spin, spins, N, atom_types,
-            self.c_param_3, self.spin_dof_type_active,
+            self.spin_dof_type_active,
         )
         return torch.cat((q_struct, q_spin), dim=-1)
 
@@ -733,7 +723,7 @@ class NEPModel(nn.Module):
         basis = batch['spin_basis']
         pi,pj = batch['pair_i_spin'],batch['pair_j_spin']
         qs, intermediates = self.spin_descriptor._contract(basis['fk'],basis['geometry'],basis['phi'],
-                                                          pi,pj,types,self.c_param_3)
+                                                          pi,pj,types)
         ei, fp = self._fit_cached(torch.cat((q,qs),-1),batch)
         gz = None
         if self.zbl is not None:
@@ -752,7 +742,7 @@ class NEPModel(nn.Module):
                 compute_virial=need_virial,backend=backend,has_q_123=self.has_q_123,
                 has_q_233=self.has_q_233,has_q_134=self.has_q_134,g_extra_ang=gz,dblm_dhat=batch['dblm_ang'])
         if derivative or need_mforce:
-            gr,gs = self.spin_descriptor.pullback(fp[:,self.struct_dim:],basis,intermediates,pi,pj,types,self.c_param_3)
+            gr,gs = self.spin_descriptor.pullback(fp[:,self.struct_dim:],basis,intermediates,pi,pj,types)
             if derivative:
                 empty_i = pi[:0]
                 empty_r = batch['rij_spin'][:0]
@@ -935,7 +925,7 @@ def slim_model(model: NEPModel, keep_type_names: List[str]) -> NEPModel:
         new_config.update({
             "model": "nep_spin",
             "spin_version": 1,
-            "spin_compress": model.spin_compress,
+            "spin_n_max": model.spin_n_max,
             "spin_basis_size": list(model.spin_basis_size),
             "spin_l_max": list(model.spin_l_max),
             "spin_cutoff": list(model.spin_cutoff),
@@ -981,6 +971,5 @@ def slim_model(model: NEPModel, keep_type_names: List[str]) -> NEPModel:
                 model.spin_descriptor.weights.data)
             new_model.spin_descriptor.center_mix.data.copy_(
                 model.spin_descriptor.center_mix.data)
-            new_model.spin_descriptor._pair_mask.copy_(model.spin_descriptor._pair_mask[ix][:, ix])
 
     return new_model

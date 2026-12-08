@@ -118,7 +118,7 @@ class NEPCalculator:
                  "has_q_1111", "has_q_112", "has_q_123", "has_q_233", "has_q_134", "dim_radial",
                  "dim_angular_3b", "dim_angular_4b", "dim_angular_5b", "dim_angular_112", "dim_angular_123",
                  "dim_angular_233", "dim_angular_134", "struct_dim", "dim", "num_lm", "spin_mode", "spin_version",
-                 "spin_order", "spin_soc", "spin_compress", "spin_basis_size", "spin_l_max", "spin_cutoff",
+                 "spin_order", "spin_soc", "spin_n_max", "spin_basis_size", "spin_l_max", "spin_cutoff",
                  "spin_cutoff_by_type", "spin_cutoff_pair", "spin_has_typewise_cutoff", "spin_dof_type_active",
                  "spin_wall_high_s", "spin_wall_high_k", "spin_wall_low_s", "spin_wall_low_k",
                  "has_spin_wall",
@@ -261,7 +261,7 @@ class NEPCalculator:
             q_spin = self.spin_descriptor(
                 descriptor_rij_spin, pi_spin, pj_spin,
                 spin_tensor, N, atom_types,
-                self.c3, self.spin_dof_type_active,
+                self.spin_dof_type_active,
             )
             q = torch.cat((q, q_spin), dim=-1)
 
@@ -529,7 +529,7 @@ class NEPCalculator:
                 descriptor_rij_spin,
                 pair_i_spin,
                 pair_j_spin,
-                spins, N, batch["atom_types"], self.c3, self.spin_dof_type_active,
+                spins, N, batch["atom_types"], self.spin_dof_type_active,
             )
             q = torch.cat((q_struct, q_spin), dim=-1)
             q_scaled = q * self.q_scaler

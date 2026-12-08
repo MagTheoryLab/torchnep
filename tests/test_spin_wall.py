@@ -28,7 +28,7 @@ def _write_input(path, extra="", types="3 Bi Fe O", spin_type="Fe"):
         "model nep_spin",
         "spin_version 1",
         "spin_order 2",
-        "spin_compress 2",
+        "spin_n_max 1",
         "spin_l_max 2",
         "spin_soc 1",
         "spin_cutoff 6",
@@ -184,8 +184,14 @@ def test_spin_wall_model_cached_autograd_calculator_parity_and_roundtrip(tmp_pat
     base_cfg = parse_nep_in(base_in)
     wall_cfg = parse_nep_in(wall_in)
 
-    base_model = NEPModel(base_cfg).double()
-    wall_model = NEPModel(wall_cfg).double()
+    # Construct both sides of the FP64 comparison with full-precision angular constants.
+    previous_dtype = torch.get_default_dtype()
+    torch.set_default_dtype(DTYPE)
+    try:
+        base_model = NEPModel(base_cfg)
+        wall_model = NEPModel(wall_cfg)
+    finally:
+        torch.set_default_dtype(previous_dtype)
     wall_model.load_state_dict(base_model.state_dict())
 
     # 3 Fe atoms: one below s_lo (|s|=1.0), one inside (|s|=3.5), one above s_hi (|s|=6.2)

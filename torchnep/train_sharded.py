@@ -254,7 +254,7 @@ def _compute_q_scaler_sharded(model, data_store, batch_size=1000,
                     batch["pair_j_spin"], batch["atom_types"],
                 ), batch["pair_i_spin"],
                 batch["pair_j_spin"], batch["spins"], batch["N"],
-                batch["atom_types"], c3, model.spin_dof_type_active,
+                batch["atom_types"], model.spin_dof_type_active,
             )
             q = torch.cat((q, q_spin), dim=-1)
         if local_real_flags is not None:

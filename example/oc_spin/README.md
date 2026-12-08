@@ -9,7 +9,7 @@ train_nep("nep.in", "train.xyz", output_dir="output")
 
 磁模型使用 `model nep_spin`、`spin_version 1`。默认 C3/L2/O2/SOC，
 本例有 30 个结构坐标和 34 个磁坐标。非 SOC 同配置有 31 个磁坐标。
-`spin_compress` 为 1–9，`spin_l_max` 为 0–4，`spin_order` 为 1–4。
+`spin_n_max` 为 0–8，对应 1–9 个磁性径向通道，`spin_l_max` 为 0–4，`spin_order` 为 1–4。
 最高支持 236 个磁坐标和 339 个总坐标。
 [独立 GPUMD c516 数值基准](../../tests/data/spin_c516/README.md)记录了基准提交和覆盖范围。
 

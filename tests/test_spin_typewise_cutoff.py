@@ -27,7 +27,7 @@ def _write_input(path, cutoffs="4 6"):
         "neuron 6\n"
         "model nep_spin\nspin_version 1\n"
         "spin_order 2\n"
-        "spin_compress 2\n"
+        "spin_n_max 1\n"
         "spin_l_max 2\n"
         "spin_soc 1\n"
         f"spin_cutoff {cutoffs}\n"
@@ -125,22 +125,21 @@ def test_spin_pair_coordinate_map_is_exact_and_differentiable(tmp_path):
     torch.testing.assert_close(mapped, rij * (6.0 / 5.0))
 
     reference = MagneticPolynomialDescriptor(
-        spin_compress=model.spin_compress,
+        spin_n_max=model.spin_n_max,
         spin_l_max=model.spin_l_max[0],
         spin_order=model.spin_order,
         spin_soc=bool(model.spin_soc),
         basis_size_radial=model.spin_basis_size[0],
-        n_max_angular=model.n_max_angular,
         cutoff_radial=5.0,
         num_types=model.num_types,
     ).double()
     with torch.no_grad():
         reference.load_state_dict(model.spin_descriptor.state_dict())
     expected = reference(
-        rij, pair_i, pair_j, spins, 2, atom_types, model.c_param_3
+        rij, pair_i, pair_j, spins, 2, atom_types
     )
     actual = model.spin_descriptor(
-        mapped, pair_i, pair_j, spins, 2, atom_types, model.c_param_3
+        mapped, pair_i, pair_j, spins, 2, atom_types
     )
     torch.testing.assert_close(actual, expected, rtol=2.0e-12, atol=2.0e-12)
 
@@ -155,7 +154,7 @@ def test_spin_pair_coordinate_map_is_exact_and_differentiable(tmp_path):
         )
         descriptor = model.spin_descriptor(
             effective, pair_i, pair_j, spins, 2,
-            atom_types, model.c_param_3,
+            atom_types,
         )
         return (descriptor * head).sum()
 
@@ -213,7 +212,7 @@ def test_spin_q_scaler_uses_typewise_coordinates(tmp_path, monkeypatch):
     )
     spin_q = model.spin_descriptor(
         mapped, pair_i, pair_j, spins, 2,
-        atom_types, model.c_param_3,
+        atom_types,
     )
     expected = torch.cat(
         (torch.zeros(2, model.struct_dim, dtype=DTYPE), spin_q), dim=1

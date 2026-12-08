@@ -107,7 +107,7 @@ def test_virial_only_and_nograd_inference():
 @pytest.mark.parametrize('cutoffs',[[4.,5.,6.],[3.,4.,6.]])
 def test_general_projection_and_typewise_cutoff(soc,order,lmax,cutoffs):
     config,_,_=read_nep_model(DATA/'c3l2s2.nep')
-    config.update(spin_soc=soc,spin_order=order,spin_l_max=[lmax,0,0],spin_compress=1,
+    config.update(spin_soc=soc,spin_order=order,spin_l_max=[lmax,0,0],spin_n_max=0,
                   spin_cutoff_by_type=cutoffs,spin_cutoff=[6.,6.])
     model=NEPModel(config).double()
     _,batch=_case()
@@ -171,9 +171,9 @@ def test_force_mforce_and_raw9_strain_are_energy_derivatives(epsilon):
 
 
 
-def _matrix_case(compress,lmax,order,soc,dtype,maximal_structural=False,cutoffs=None,device='cuda'):
+def _matrix_case(channels,lmax,order,soc,dtype,maximal_structural=False,cutoffs=None,device='cuda'):
     config,_,_=read_nep_model(DATA/'c3l2s2.nep')
-    config.update(spin_compress=compress,spin_l_max=[lmax,0,0],spin_order=order,spin_soc=soc,
+    config.update(spin_n_max=channels - 1,spin_l_max=[lmax,0,0],spin_order=order,spin_soc=soc,
                   n_max_radial=1,n_max_angular=1,basis_size_radial=2,basis_size_angular=2,
                   spin_basis_size=[2,0],l_max=[2,0,0],neuron=4)
     if maximal_structural:
@@ -181,7 +181,7 @@ def _matrix_case(compress,lmax,order,soc,dtype,maximal_structural=False,cutoffs=
                       basis_size_angular=8,spin_basis_size=[8,0],l_max=[8,2,1])
     if cutoffs is not None:
         config['spin_cutoff_by_type']=cutoffs
-    torch.manual_seed(17+compress+10*lmax+100*order+1000*soc)
+    torch.manual_seed(17+channels+10*lmax+100*order+1000*soc)
     model=NEPModel(config).to(device=device,dtype=dtype)
     gpumd_init_parameters(model)
     _,batch=_case(device=device,dtype=dtype)
@@ -207,41 +207,41 @@ def test_all_legal_magnetic_truncations_against_raw_ad():
     from torchnep.compiled_autograd import apply_compile_patches
     apply_compile_patches()
     passed=0
-    for compress in range(1,10):
+    for channels in range(1,10):
         for lmax in range(5):
             for order in range(1,5):
                 for soc in (0,1):
-                    model,batch=_matrix_case(compress,lmax,order,soc,torch.float64)
+                    model,batch=_matrix_case(channels,lmax,order,soc,torch.float64)
                     actual=model.compute_properties_cached(batch,need_virial=True,backend='mulsum')
                     expected=_raw(model,batch,backend='mulsum')
                     worst=0.
                     for key in expected:
                         worst=max(worst,(actual[key]-expected[key]).abs().max().item())
                         torch.testing.assert_close(actual[key],expected[key],rtol=2e-9,atol=2e-11,
-                                                   msg=lambda s:f'C{compress} L{lmax} O{order} SOC{soc} {key}: {s}')
+                                                   msg=lambda s:f'C{channels} L{lmax} O{order} SOC{soc} {key}: {s}')
                     ga=torch.autograd.grad(_loss(actual),tuple(model.parameters()),allow_unused=True)
                     gb=torch.autograd.grad(_loss(expected),tuple(model.parameters()),allow_unused=True)
                     for (name,_),a,b in zip(model.named_parameters(),ga,gb):
                         assert (a is None)==(b is None),name
                         if a is not None:
                             torch.testing.assert_close(a,b,rtol=2e-9,atol=2e-11,
-                                                       msg=lambda s:f'C{compress} L{lmax} O{order} SOC{soc} {name}: {s}')
+                                                       msg=lambda s:f'C{channels} L{lmax} O{order} SOC{soc} {name}: {s}')
                     passed+=1
-                    print(f'SPIN_MATRIX C{compress} L{lmax} O{order} SOC{soc} output_max_abs={worst:.3e}',flush=True)
+                    print(f'SPIN_MATRIX C{channels} L{lmax} O{order} SOC{soc} output_max_abs={worst:.3e}',flush=True)
     assert passed==360
     print(f'SPIN_MATRIX_SUMMARY passed={passed}',flush=True)
 
 
 @pytest.mark.skipif(_MATRIX_SKIP,reason='set TORCHNEP_TEST_SPIN_MATRIX=1 on CUDA')
-@pytest.mark.parametrize('compress,lmax,order,soc,maximal_structural,dtype',[
+@pytest.mark.parametrize('channels,lmax,order,soc,maximal_structural,dtype',[
     (9,0,4,1,False,torch.float32),(1,4,4,0,False,torch.float32),(2,4,4,1,False,torch.float32),
     (3,1,3,1,False,torch.float32),(3,3,2,0,False,torch.float32),(1,0,1,0,False,torch.float32),
     *[(9,l,o,s,True,d) for l,o,s in ((2,2,1),(4,4,0),(4,4,1))
       for d in (torch.float32,torch.float64)]])
-def test_compiled_magnetic_boundary_configurations(compress,lmax,order,soc,maximal_structural,dtype):
+def test_compiled_magnetic_boundary_configurations(channels,lmax,order,soc,maximal_structural,dtype):
     from torchnep.compiled_autograd import apply_compile_patches
     apply_compile_patches()
-    model,batch=_matrix_case(compress,lmax,order,soc,dtype,maximal_structural)
+    model,batch=_matrix_case(channels,lmax,order,soc,dtype,maximal_structural)
     compiled=torch.compile(model._cached_core,dynamic=True,fullgraph=True)
     actual=model.compute_properties_cached(batch,need_virial=True,backend='mulsum',core_fn=compiled)
     expected=_raw(model,batch,backend='mulsum')
@@ -285,11 +285,11 @@ def test_all_magnetic_truncations_symmetry_and_derivative_covariance(device):
     identity=torch.eye(3,dtype=torch.float64,device=device)
     reflection=rotation@torch.diag(identity.new_tensor([-1.,1.,1.]))
     passed=0
-    for compress in range(1,10):
+    for channels in range(1,10):
         for lmax in range(5):
             for order in range(1,5):
                 for soc in (0,1):
-                    model,batch=_matrix_case(compress,lmax,order,soc,torch.float64,
+                    model,batch=_matrix_case(channels,lmax,order,soc,torch.float64,
                                             cutoffs=[3.,4.,6.],device=device)
                     model.eval()
                     # Order-four primitives must be appreciable in this check.
@@ -316,7 +316,7 @@ def test_all_magnetic_truncations_symmetry_and_derivative_covariance(device):
                         for key in ('rij_rad','rij_ang','rij_spin'):
                             changed[key]=batch[key]@space
                         actual_q=descriptors(changed)
-                        message=f'C{compress} L{lmax} O{order} SOC{soc} {label}'
+                        message=f'C{channels} L{lmax} O{order} SOC{soc} {label}'
                         # Magnetic harmonics use FP64 tables. Structural constants
                         # retain their production FP32 rounding after model.double().
                         torch.testing.assert_close(actual_q[:,model.struct_dim:],q[:,model.struct_dim:],
@@ -332,7 +332,7 @@ def test_all_magnetic_truncations_symmetry_and_derivative_covariance(device):
                             torch.testing.assert_close(actual[key],value,rtol=8e-7,atol=2e-9,
                                                        msg=message+' '+key)
                     passed+=1
-                    print(f'SPIN_SYMMETRY C{compress} L{lmax} O{order} SOC{soc} passed',flush=True)
+                    print(f'SPIN_SYMMETRY C{channels} L{lmax} O{order} SOC{soc} passed',flush=True)
     assert passed==360
     print(f'SPIN_SYMMETRY_SUMMARY passed={passed}',flush=True)
 

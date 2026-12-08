@@ -53,7 +53,7 @@ def _config():
         "l_max": [4, 2, 0],
         "neuron": 8,
         "model": "nep_spin",
-        "spin_compress": 2,
+        "spin_n_max": 1,
         "spin_basis_size": [8, 0],
         "spin_l_max": [2, 0, 0],
         "spin_cutoff": [6.0],
@@ -170,7 +170,7 @@ def test_spin_defaults_match_gpumd_c516(tmp_path):
     )
     config = parse_nep_in(path)
     assert config["spin_order"] == 2
-    assert config["spin_compress"] == 3
+    assert config["spin_n_max"] == 2
     assert config["spin_l_max"] == [2, 0, 0]
     assert config["spin_soc"] == 1
     assert "spin_curriculum" not in config
