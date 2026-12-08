@@ -673,12 +673,12 @@ def compute_zbl_pair(atom_types, pair_i, pair_j, rij,
     if not need_grad:
         return e_half, None
 
-    # d(phi)/dd = d(phi)/dx * a_inv;  d(fc)/dd via the clamped t: sin(pi*t)
-    # vanishes at both clamp boundaries, so the formula is exact everywhere.
+    # d(phi)/dd = d(phi)/dx * a_inv.
     dphi = -(ZBL_PARA[0] * ZBL_PARA[1] * e1 + ZBL_PARA[2] * ZBL_PARA[3] * e2
              + ZBL_PARA[4] * ZBL_PARA[5] * e3
              + ZBL_PARA[6] * ZBL_PARA[7] * e4) * a_inv
-    dfc = -0.5 * PI * torch.sin(PI * t) * inv_w
+    # sin(pi) rounds away from zero at and beyond the outer cutoff.
+    dfc = torch.where(d < rc_o, -0.5 * PI * torch.sin(PI * t) * inv_w, 0.0)
     # e_pair = zizj * phi * fc / d
     de = zizj * (dphi * fc + phi * dfc - phi * fc / d) / d
     g = (0.5 * de / d).unsqueeze(-1) * rij

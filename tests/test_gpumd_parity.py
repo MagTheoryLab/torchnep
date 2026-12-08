@@ -344,6 +344,41 @@ def test_train_vs_predict(fixture, device, dtype_s):
     assert dV < tol, f"{msg}  (V tol={tol})"
 
 
+@_DT
+@pytest.mark.parametrize("distance,energy,force", [
+    (1.8, 0.591789603, 7.773761749),
+    (2.0, 0.0, 0.0),
+    (2.1, 0.0, 0.0),
+])
+def test_typewise_zbl_global_cap(tmp_path, dtype_s, distance, energy, force):
+    # GPUMD c516 universal ZBL for Pb-Pb: min(2.426662, 2.0) with inner = 0.
+    dtype = DTYPE_MAP[dtype_s]
+    model = NEPModel(dict(num_types=1, type_names=["Pb"], cutoff_radial=4.,
+                          cutoff_angular=3., n_max_radial=1, n_max_angular=1,
+                          basis_size_radial=2, basis_size_angular=2, l_max=[1, 0, 0],
+                          neuron=2, zbl=2., typewise_cutoff_zbl_factor=0.7)).to(dtype)
+    with torch.no_grad():
+        for param in model.parameters():
+            param.zero_()  # Isolate the ZBL energy and its derivatives.
+    path = tmp_path / "nep.txt"
+    model.save_nep_txt(path, 1, 1)
+    calc = NEPCalculator(path, dtype=dtype)
+    frame = dict(natoms=2, species=["Pb", "Pb"], cell=np.eye(3) * 20,
+                 positions=np.array([[0., 0., 0.], [distance, 0., 0.]]))
+    structures = _preprocess_for_prediction([frame], calc, NP_DTYPE_MAP[dtype_s])
+    b = _build_batch(structures, [0], calc, dtype, torch.device("cpu"))
+    eager = model.compute_properties(
+        b["rij_rad"], b["rij_ang"], b["pair_i_rad"], b["pair_j_rad"],
+        b["pair_i_ang"], b["pair_j_ang"], b["atom_types"], 2, b["struct_idx"], 1)
+    cached = model.compute_properties_cached(b)
+    loaded = calc.compute(frame["species"], frame["positions"], frame["cell"])
+    for energies, forces in ((eager["Ei"], eager["forces"]), (cached["Ei"], cached["forces"]),
+                             (loaded["energy"], loaded["forces"])):
+        assert energies.sum().item() == pytest.approx(energy, rel=1e-5, abs=0)
+        np.testing.assert_allclose(forces.detach().numpy(), [[-force, 0, 0], [force, 0, 0]],
+                                   rtol=1e-5, atol=0)
+
+
 @_DEV
 def test_output_parity_with_gpumd(device, tmp_path):
     """predict_dataset's virial_train.out / stress_train.out match GPUMD column

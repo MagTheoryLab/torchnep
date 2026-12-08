@@ -140,6 +140,8 @@ class NEPModel(nn.Module):
             atomic_numbers = [ELEMENTS.index(n) + 1 for n in self.type_names]
             self.register_buffer("atomic_numbers",
                                  torch.tensor(atomic_numbers, dtype=torch.long))
+            self.zbl_rc_outer = self.zbl
+            self.zbl_rc_inner = self.zbl / 2.0
             tw = config.get("typewise_cutoff_zbl_factor", None)
             if tw is not None:
                 # COVALENT_RADIUS is 0-indexed, atomic_numbers is real Z -> z-1.
@@ -147,13 +149,7 @@ class NEPModel(nn.Module):
                 self.register_buffer("zbl_rc_inner_per_type", torch.tensor(rc_i))
                 self.register_buffer("zbl_rc_outer_per_type",
                                      torch.tensor([2.0 * r for r in rc_i]))
-                self.zbl_rc_inner = min(rc_i)
-                self.zbl_rc_outer = max(2.0 * r for r in rc_i)
                 self.zbl_typewise_factor = tw
-            else:
-                self.zbl_rc_inner = self.zbl / 2.0
-                self.zbl_rc_outer = self.zbl
-                self.zbl_typewise_factor = None
 
             # (T, T) per-type-pair tables for the compiled ZBL term
             # (ops.compute_zbl_pair): gathering from these keeps the whole
