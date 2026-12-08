@@ -176,8 +176,7 @@ supports up to 339 total coordinates, including its maximum 103 structural
 coordinates. Training inputs and model files both enforce the spin cutoff
 range above; models with magnetic cutoffs below 3 Å are rejected.
 
-Angular structural coefficients are reused at the spin cutoff; `spin_basis_size` follows the angular basis and
-may only repeat that value. All configured primitives train from the first
+Each ordered element pair has independent spin radial coefficients. `spin_basis_size` accepts 0–12 and defaults to the angular basis size. All configured primitives train from the first
 epoch. Zero spins retain degree-zero geometric channels. Magnetic scaling is
 `1/max(RMS, range, 1)`, without centering.
 
@@ -201,8 +200,8 @@ model nep                 # or nep_spin, with spin_version 1
 ```
 
 Parameters are per-type ANN weights, shared bias, pair-first structural radial
-and angular coefficients, then (spin only) radial mix, path weights and center
-mix. Only the c516 named-block format is accepted. Older `nep4[_zbl]` and
+and angular coefficients, then (spin only) pair/channel/basis radial coefficients, path weights and center
+mix. New spin files carry `spin_radial independent`. Unmarked v1 files use the original shared angular contraction. Only the c516 named-block format is accepted. Older `nep4[_zbl]` and
 `nep4_spin2/3` text files are rejected. Experimental
 `spin_mode 2/3`, split DOF/environment masks, their weights and specialized CUDA
 experiments have been removed; those spin models require retraining.
@@ -219,7 +218,7 @@ ordinary NEP does. Compilation adds startup time, so short runs may be slower;
 `use_compile=False` selects the eager cached path, while
 `use_autograd_forces=True` retains raw-coordinate autograd as a reference.
 
-The shared angular-coefficient contraction uses one-hot matmul to avoid
+The type-pair coefficient contraction uses one-hot matmul to avoid
 contended gradient atomics at low element counts. On CUDA, lattice and spin
 harmonics through L4 use fused polynomial evaluation and analytic derivatives.
 CPU, higher lattice orders and compiled force tracing retain the tensor reference.

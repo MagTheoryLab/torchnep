@@ -1152,10 +1152,13 @@ def _q_scaler_reference(model, gpumd_init):
         return torch.ones_like(c2), torch.ones_like(c3) if c3 is not None else None, None
 
     reference = deepcopy(spin)
-    projections = (reference.radial_mix, reference.weights, reference.center_mix)
-    # GPUMD draws the ANN weights first, then visits structural coefficients channel/basis/pair.
+    c_sp = reference.c_spin
+    num_types, _, spin_c, spin_k = c_sp.shape
+    projections = (reference.weights, reference.center_mix)
+    # GPUMD draws ANN weights first, then c2, c3 (channel/basis/pair), then c_spin (pair/channel/basis),
+    # then weights and center_mix.
     offset = model.num_types * model.num_neurons * (model.dim + 1)
-    size = offset + c2.numel() + c3.numel() + sum(p.numel() for p in projections)
+    size = offset + c2.numel() + c3.numel() + c_sp.numel() + sum(p.numel() for p in projections)
     draws = _gpumd_spin_reference_normals(size)[offset:]
     coefficients = []
     for param in (c2, c3):
@@ -1164,7 +1167,15 @@ def _q_scaler_reference(model, gpumd_init):
         values[np.arange(channels), np.arange(channels) % basis, :] += 1
         coefficients.append(torch.from_numpy(values.transpose(2, 0, 1).reshape(param.shape)).to(param))
         draws = draws[param.numel():]
-    for param, scale in zip(projections, (1.0 / np.sqrt(np.float32(c3.shape[-2])), 0.2, 0.2)):
+    from .spin_schema import spin_radial_dct_basis
+    base = spin_radial_dct_basis(spin_c, spin_k, scale=1.0).astype(np.float32)
+    noise = np.float32(0.01) * draws[:c_sp.numel()].reshape(num_types, num_types, spin_c, spin_k)
+    draws = draws[c_sp.numel():]
+    c_sp_ref = torch.from_numpy(base[None, None, :, :] + noise).to(c_sp)
+    active = model.spin_dof_type_active
+    reference._pair_mask.copy_((active[:, None] | active[None, :])[:, :, None, None])
+    reference.c_spin.copy_(c_sp_ref * reference._pair_mask)
+    for param, scale in zip(projections, (0.2, 0.2)):
         values = draws[:param.numel()].reshape(param.shape) * np.float32(scale)
         param.copy_(torch.from_numpy(values))
         draws = draws[param.numel():]

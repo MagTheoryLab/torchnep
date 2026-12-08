@@ -132,6 +132,7 @@ def test_spin_pair_coordinate_map_is_exact_and_differentiable(tmp_path):
         basis_size_radial=model.spin_basis_size[0],
         n_max_angular=model.n_max_angular,
         cutoff_radial=5.0,
+        num_types=model.num_types,
     ).double()
     with torch.no_grad():
         reference.load_state_dict(model.spin_descriptor.state_dict())

@@ -17,8 +17,8 @@ These rules apply to `model nep_spin / spin_version 1`, synchronized with GPUMD 
   Do not reintroduce staged order gates, zeroed O3 ANN initialization, or
   curriculum-triggered scaler refresh. Reject every `spin_curriculum` input,
   including disabled spellings and disabled config dictionaries.
-- Spin scaling is `1/max(RMS, range, 1)`, without centering. Reuse structural
-  angular coefficients; do not add independent magnetic radial coefficients.
+- Spin scaling is `1/max(RMS, range, 1)`, without centering. Use independent radial coefficients per
+  ordered pair and spin channel. Mark new v1 exports with `spin_radial independent`.
 - Read and write ordinary and magnetic models only in the c516 named-block
   format. Do not add old-text readers, unsigned checkpoint fallbacks, default
   state injection, DDP-prefix rewriting, or retired schedule/cache migrations.

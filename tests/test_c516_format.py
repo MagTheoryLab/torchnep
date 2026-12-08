@@ -143,11 +143,79 @@ def test_semantic_mismatch_fails_before_mutation(tmp_path,field,value):
     for key,val in before.items():torch.testing.assert_close(model.state_dict()[key],val,rtol=0,atol=0)
 
 
-@pytest.mark.parametrize('extra',['spin_mode 2','spin_mode 3','spin_env_type Fe','spin_dof_type Fe','spin_version 2','spin_basis_size 9','spin_cutoff 9','spin_order 5','spin_l_max 5','spin_compress 10','spin_cutoff nan'])
+@pytest.mark.parametrize('extra',['spin_mode 2','spin_mode 3','spin_env_type Fe','spin_dof_type Fe','spin_version 2','spin_basis_size 13','spin_cutoff 9','spin_order 5','spin_l_max 5','spin_compress 10','spin_cutoff nan'])
 def test_removed_or_invalid_input_rejected(tmp_path,extra):
     path=tmp_path/'nep.in'
     path.write_text('type 1 Fe\nmodel nep_spin\n'+extra+'\n')
     with pytest.raises(ValueError):parse_nep_in(path)
+
+
+def test_independent_spin_basis_size_and_legacy_roundtrip(tmp_path):
+    # 1. spin_basis_size can differ from basis_size_angular without version bump.
+    nep_in = tmp_path / 'nep.in'
+    nep_in.write_text(
+        'type 3 Fe Bi O\nmodel nep_spin\ncutoff 6 5\nn_max 4 4\nbasis_size 8 6\n'
+        'l_max 4 2 0\nneuron 8\nspin_version 1\nspin_basis_size 10\nspin_compress 4\n'
+        'spin_l_max 2\nspin_order 2\nspin_soc 1\nspin_cutoff 6\nspin_type Fe\n'
+    )
+    cfg = parse_nep_in(nep_in)
+    assert cfg['spin_basis_size'] == [10, 0]
+    m = NEPModel(cfg).double()
+    assert m.spin_descriptor.c_spin.shape == (3, 3, 4, 11)
+    # Non-magnetic pairs (Bi-Bi, Bi-O, O-Bi, O-O) start identically zero.
+    for i in (1, 2):
+        for j in (1, 2):
+            assert torch.equal(m.spin_descriptor.c_spin[i, j], torch.zeros(4, 11, dtype=torch.float64))
+    out = tmp_path / 'indep.nep.txt'
+    m.save_nep_txt(out, 64, 64)
+    assert 'spin_version 1' in out.read_text()
+    assert 'spin_basis_size 10' in out.read_text()
+    m2 = NEPModel(read_nep_model(out)[0]).double()
+    m2.load_weights_from_nep_txt(out)
+    torch.testing.assert_close(m2.spin_descriptor.c_spin, m.spin_descriptor.c_spin, rtol=0, atol=0)
+    # 2. Legacy shared fixture loads losslessly and roundtrips into canonical independent layout.
+    legacy = DATA / 'spin_c516/c3l2s2.nep'
+    c_leg = NEPCalculator(legacy)
+    frame = dict(
+        species=['Fe', 'Bi', 'O'],
+        positions=np.array([[0., 0., 0.], [2.1, 0.3, 0.2], [0.2, 1.9, -0.1]]),
+        cell=np.eye(3) * 15.0,
+        spins=np.array([[0., 0., 4.0], [0., 0., 0.], [0., 0., 0.]]),
+    )
+    r_leg = c_leg.compute(frame['species'], frame['positions'], frame['cell'], spins=frame['spins'])
+    out_canon = tmp_path / 'canon.nep.txt'
+    m_leg = NEPModel(read_nep_model(legacy)[0]).double()
+    m_leg.load_weights_from_nep_txt(legacy)
+    resumed = NEPModel(read_nep_model(legacy)[0]).double()
+    resumed.load_state_dict(m_leg.state_dict())
+    torch.testing.assert_close(resumed.spin_descriptor._effective_c_spin(),
+                               m_leg.spin_descriptor.c_spin, rtol=0, atol=0)
+    m_leg.save_nep_txt(out_canon, 64, 64)
+    c_can = NEPCalculator(out_canon)
+    r_can = c_can.compute(frame['species'], frame['positions'], frame['cell'], spins=frame['spins'])
+    for k in ('energy', 'forces', 'virial', 'mforces', 'tau'):
+        np.testing.assert_allclose(r_can[k], r_leg[k], rtol=1e-13, atol=1e-13)
+
+
+def test_equal_size_spin_layouts_are_unambiguous(tmp_path):
+    torch.manual_seed(13)
+    model = NEPModel(dict(model="nep_spin", num_types=1, type_names=["Fe"], neuron=8,
+                          cutoff_radial=5., cutoff_angular=4., n_max_radial=2, n_max_angular=4,
+                          basis_size_radial=4, basis_size_angular=4, l_max=[2, 0, 0])).double()
+    # Shared parameters from the pre-independent implementation with this seed.
+    assert model.c_param_2.flatten()[0].item() == pytest.approx(0.0366896093)
+    assert model.fitting_nets[0].w0.flatten()[0].item() == pytest.approx(0.118002966)
+    path = tmp_path / "collision.nep"
+    model.save_nep_txt(path, 32, 32)
+    canonical = path.read_text()
+    assert "spin_radial independent\n" in canonical
+    raw = model.spin_descriptor.c_spin.detach().clone()
+    model.load_weights_from_nep_txt(path)
+    torch.testing.assert_close(model.spin_descriptor.c_spin, raw)
+    path.write_text(canonical.replace("spin_radial independent\n", ""))
+    model.load_weights_from_nep_txt(path)
+    expected = torch.einsum("ijak,ac->ijck", model.c_param_3, raw.reshape(5, 3))
+    torch.testing.assert_close(model.spin_descriptor.c_spin, expected)
 
 
 def test_ordinary_energy_reference_survives_all_prediction_paths_and_checkpoint(tmp_path):

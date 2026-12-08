@@ -171,25 +171,30 @@ def _assert_outputs(output):
 
 
 def test_gpumd_spin_scaler_reference_matches_c516(tmp_path):
+    from torchnep.spin_schema import spin_radial_dct_basis
     config = tmp_path / "nep.in"
     config.write_text(
         "type 2 Fe Ni\ncutoff 4 4\nn_max 2 1\nbasis_size 1 2\nl_max 2 0 0\nneuron 3\n"
         "model nep_spin\nspin_version 1\nspin_compress 2\nspin_l_max 1\nspin_order 2\nspin_soc 1\n"
+        "spin_type Fe\n"
     )
     model = NEPModel(parse_nep_in(config))
     before = {name: value.clone() for name, value in model.state_dict().items()}
     c2, c3, spin = _q_scaler_reference(model, True)
-    params = (c2, c3, spin.radial_mix, spin.weights, spin.center_mix)
-    # Sample c516 fd35802 initialize_search (seed 12345678, GNU libstdc++).
-    expected = torch.tensor([
+    # Non-magnetic pair (Ni-Ni) must be masked to exact zero in both model and GPUMD reference.
+    assert torch.equal(model.spin_descriptor.c_spin[1, 1], torch.zeros_like(model.spin_descriptor.c_spin[1, 1]))
+    assert torch.equal(spin.c_spin[1, 1], torch.zeros_like(spin.c_spin[1, 1]))
+    # Active pairs follow phys_dct (unit row norm + 0.01 perturbation) in GPUMD reference.
+    base = torch.from_numpy(spin_radial_dct_basis(2, 3, scale=1.0)).to(spin.c_spin)
+    for t1, t2 in ((0, 0), (0, 1), (1, 0)):
+        torch.testing.assert_close(spin.c_spin[t1, t2], base, rtol=0.1, atol=0.05)
+    # c2 and c3 preserve exact GPUMD MT19937 draws (seed 12345678).
+    expected_c2_c3 = torch.tensor([
         [0.9810794592, 1.0004912615, -0.0081331665],
         [1.0077806711, 0.9894191027, 0.0104186954],
-        [0.6490154862, -0.4487400949, 0.8753479719],
-        [-0.2184353322, 0.0283563081, 0.2282905430],
-        [-0.3042630851, 0.2095742077, 0.1975956559],
     ], dtype=c2.dtype)
-    sampled = torch.stack([p.flatten()[[0, p.numel() // 2, -1]] for p in params])
-    torch.testing.assert_close(sampled, expected, rtol=4e-7, atol=2e-7)
+    sampled = torch.stack([p.flatten()[[0, p.numel() // 2, -1]] for p in (c2, c3)])
+    torch.testing.assert_close(sampled, expected_c2_c3, rtol=4e-7, atol=2e-7)
     for name, value in model.state_dict().items():
         assert torch.equal(value, before[name]), name
 

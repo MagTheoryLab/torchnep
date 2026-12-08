@@ -12,11 +12,12 @@ from .cuda_harmonics import fused_harmonics, harmonic_basis_and_derivatives
 
 
 class MagneticPolynomialDescriptor(torch.nn.Module):
-    """One learned radial mix, coupling-path weights and on-site primitive mix."""
+    """Independent per-pair spin radial coefficients, coupling-path weights and on-site primitive mix."""
 
     def __init__(self, spin_compress=3, spin_l_max=2, spin_order=2,
                  spin_soc=True, basis_size_radial=8, cutoff_radial=6.0,
-                 n_max_angular=4):
+                 n_max_angular=4, num_types=1, pair_mask=None,
+                 defer_c_spin_init=False):
         super().__init__()
         if not 1 <= spin_compress <= 9:
             raise ValueError("spin_compress must be in [1, 9]")
@@ -100,11 +101,38 @@ class MagneticPolynomialDescriptor(torch.nn.Module):
         self.register_buffer("local_spin", torch.tensor(self.local_primitives,dtype=torch.long),persistent=False)
         self.register_buffer("density_index", self.geometry*spin_components+self.spin,persistent=False)
         self.register_buffer("center_density_index", self.geometry*spin_components,persistent=False)
-        self.radial_mix = torch.nn.Parameter(torch.empty(n_max_angular+1, spin_compress))
+        self.num_types = int(num_types)
+        self.c_spin = torch.nn.Parameter(torch.zeros(
+            self.num_types, self.num_types, spin_compress, basis_size_radial + 1))
         self.weights = torch.nn.Parameter(torch.empty(path, spin_compress))
         self.center_mix = torch.nn.Parameter(torch.empty(len(self.primitives)-1, spin_compress))
-        for parameter in self.parameters():
-            torch.nn.init.uniform_(parameter, -1., 1.)
+        if pair_mask is None:
+            pair_mask = torch.ones(self.num_types, self.num_types, dtype=torch.bool)
+        self.register_buffer("_pair_mask", torch.as_tensor(pair_mask, dtype=torch.bool).reshape(
+            self.num_types, self.num_types, 1, 1))
+        # Preserve the shared-model RNG sequence for the projection, structural and ANN weights.
+        torch.empty(n_max_angular + 1, spin_compress).uniform_(-1., 1.)
+        torch.nn.init.uniform_(self.weights, -1., 1.)
+        torch.nn.init.uniform_(self.center_mix, -1., 1.)
+        if not defer_c_spin_init:
+            self.init_c_spin(scale=0.35)
+
+    def init_c_spin(self, scale=0.35):
+        """Initialize independent c_spin with DCT coefficient rows and small per-pair noise."""
+        from .spin_schema import spin_radial_dct_basis
+        with torch.no_grad():
+            cs = self.c_spin
+            _, _, channels, basis_count = cs.shape
+            base = torch.from_numpy(
+                spin_radial_dct_basis(channels, basis_count, scale=scale)
+            ).to(dtype=torch.float64, device=cs.device)
+            noise = (0.01 * float(scale)) * torch.randn(
+                cs.shape, dtype=torch.float64, device=cs.device)
+            cs.copy_((base.unsqueeze(0).unsqueeze(0) + noise).to(dtype=cs.dtype))
+            cs.mul_(self._pair_mask)
+
+    def _effective_c_spin(self):
+        return self.c_spin * self._pair_mask
 
     def _harmonics(self, xyz):
         fused = fused_harmonics(xyz, self.spin_l_max)
@@ -123,7 +151,7 @@ class MagneticPolynomialDescriptor(torch.nn.Module):
                           for degree, rank, _ in self.primitives], -1)
 
     def forward(self, rij, pair_i, pair_j, spins, n_atoms, atom_types,
-                c_angular, spin_type_active=None):
+                c_angular=None, spin_type_active=None):
         if n_atoms != spins.shape[0]:
             raise ValueError('n_atoms must match the number of spin rows')
         if spin_type_active is not None:
@@ -134,10 +162,10 @@ class MagneticPolynomialDescriptor(torch.nn.Module):
         basis = ops.chebyshev_basis(distance, self.cutoff_radial, self.basis_size_radial)
         return self._contract(basis, geometry, phi, pair_i, pair_j, atom_types, c_angular)[0]
 
-    def _contract(self, basis, geometry, phi, pair_i, pair_j, atom_types, c_angular):
+    def _contract(self, basis, geometry, phi, pair_i, pair_j, atom_types, c_angular=None):
         n_atoms = phi.shape[0]
-        angular = ops._type_contraction_mulsum(basis, pair_i, pair_j, atom_types, c_angular)
-        radial = angular @ self.radial_mix
+        radial = ops._type_contraction_mulsum(
+            basis, pair_i, pair_j, atom_types, self._effective_c_spin())
         edge = torch.einsum('ec,eg,ep->ecgp', radial, geometry, phi[pair_j])
         density = phi.new_zeros(n_atoms, self.spin_compress,
                                  geometry.shape[-1], self.spin_components).index_add(0, pair_i, edge)
@@ -186,7 +214,7 @@ class MagneticPolynomialDescriptor(torch.nn.Module):
         return dict(phi=phi,dphi=dphi,geometry=geometry,dgeometry=dy,
                     fk=fk,fkp=fkp,hat=hat)
 
-    def pullback(self, fp, basis, intermediates, pair_i, pair_j, atom_types, c_angular):
+    def pullback(self, fp, basis, intermediates, pair_i, pair_j, atom_types, c_angular=None):
         """Exact chain rule to pair coordinates and spins, differentiable in weights."""
         density, tensors, radial = intermediates
         phi, geometry = basis['phi'], basis['geometry']
@@ -211,7 +239,8 @@ class MagneticPolynomialDescriptor(torch.nn.Module):
         gr = torch.einsum('ecgp,eg,ep->ec',edge_pull,geometry,phi[pair_j])
         gy = torch.einsum('ecgp,ec,ep->eg',edge_pull,radial,phi[pair_j])
         gp = gp.index_add(0,pair_j,torch.einsum('ecgp,ec,eg->ep',edge_pull,radial,geometry))
-        radial_prime = ops._type_contraction_mulsum(basis['fkp'],pair_i,pair_j,atom_types,c_angular) @ self.radial_mix
+        radial_prime = ops._type_contraction_mulsum(
+            basis['fkp'], pair_i, pair_j, atom_types, self._effective_c_spin())
         dr = (gr*radial_prime).sum(-1,keepdim=True)*basis['hat']
         dr = dr + (gy.unsqueeze(-1)*basis['dgeometry']).sum(1)
         ds = (gp.unsqueeze(-1)*basis['dphi']).sum(1)

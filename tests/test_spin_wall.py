@@ -263,12 +263,16 @@ def test_spin_wall_model_cached_autograd_calculator_parity_and_roundtrip(tmp_pat
     for bad_line, error in (
         ("spin_wall 2 1.2 5 2.5", "four numeric values per element"),
         ("spin_wall auto 0 0 0 2 1.2 5 2.5 0 0 0 0", "only allowed in training"),
-        ("spin_wall_high 0 0 5 2.5 0 0", "model metadata"),
+        (wall_lines[0] + "\nspin_wall_high 0 0 5 2.5 0 0", "mixed spin_wall"),
     ):
         bad_txt.write_text(wall_txt.read_text().replace(wall_lines[0], bad_line))
         with pytest.raises(ValueError, match=error):
             read_nep_model(bad_txt)
 
+    split_path = tmp_path / "split.nep"
+    split_path.write_text(wall_txt.read_text().replace(
+        wall_lines[0], "spin_wall_low 0 0 2 1.2 0 0\nspin_wall_high 0 0 5 2.5 0 0"))
+    assert read_nep_model(split_path)[0]["spin_wall"] == read_nep_model(wall_txt)[0]["spin_wall"]
     restored = NEPModel(wall_cfg).double()
     restored.load_weights_from_nep_txt(wall_txt)
     assert restored.architecture_signature() == wall_model.architecture_signature()

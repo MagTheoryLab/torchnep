@@ -10,7 +10,8 @@ from torchnep.magnetic_polynomial import MagneticPolynomialDescriptor
 def _case(soc=1, order=2, lmax=2, compress=3):
     torch.manual_seed(23)
     descriptor = MagneticPolynomialDescriptor(compress, lmax, order, soc,
-                                               basis_size_radial=3, n_max_angular=2).double()
+                                               basis_size_radial=3, n_max_angular=2,
+                                               num_types=2).double()
     positions = torch.randn(4, 3, dtype=torch.float64)
     i, j = torch.where(~torch.eye(4, dtype=torch.bool))
     rij = positions[j] - positions[i]
@@ -22,12 +23,12 @@ def _case(soc=1, order=2, lmax=2, compress=3):
 
 @pytest.mark.parametrize('soc,dimension,paths,components', [(1,34,33,34),(0,31,21,81)])
 def test_c516_default_layout(soc, dimension, paths, components):
-    descriptor = MagneticPolynomialDescriptor(spin_soc=soc)
+    descriptor = MagneticPolynomialDescriptor(spin_soc=soc, num_types=2)
     assert descriptor.dim == dimension
     assert descriptor.path_count == paths
     assert descriptor.components == components
-    assert descriptor.radial_mix.shape == (5,3)
-    assert descriptor.center_mix.shape == (3,3)
+    assert descriptor.c_spin.shape == (2, 2, 3, 9)
+    assert descriptor.center_mix.shape == (3, 3)
 
 
 @torch.random.fork_rng(devices=[])
@@ -71,10 +72,10 @@ def test_gradcheck_and_gradgradcheck_including_projection_weights(soc):
     descriptor,args = _case(soc=soc,order=2,lmax=1,compress=1)
     rij,i,j,spins,n,types,angular=args
     params = dict(descriptor.named_parameters())
-    def forward(r,s,c,*weights):
+    def forward(r,s,*weights):
         from torch.func import functional_call
-        return functional_call(descriptor,dict(zip(params,weights)),(r,i,j,s,n,types,c))
-    inputs=(rij.requires_grad_(),spins.requires_grad_(),angular.requires_grad_(),*params.values())
+        return functional_call(descriptor,dict(zip(params,weights)),(r,i,j,s,n,types,angular))
+    inputs=(rij.requires_grad_(),spins.requires_grad_(),*params.values())
     assert torch.autograd.gradcheck(forward,inputs,fast_mode=True)
     assert torch.autograd.gradgradcheck(forward,inputs,fast_mode=True)
 
@@ -96,14 +97,16 @@ def test_zero_spin_geometry_and_inactive_type_semantics():
     torch.testing.assert_close(descriptor(rij[perm],i[perm],j[perm],spins,n,types,angular),descriptor(*args))
 
 
-def test_shared_structural_angular_weights_receive_magnetic_gradients():
+def test_independent_spin_radial_weights_decoupled_from_structural_angular():
     descriptor,args=_case()
     *rest,angular=args
     angular.requires_grad_()
     q=descriptor(*rest,angular)
-    gradient=torch.autograd.grad(q.sum(),angular)[0]
-    assert torch.count_nonzero(gradient)>0
-    assert not hasattr(descriptor,'radial_leg_mix')
+    grad_ang, grad_cspin = torch.autograd.grad(
+        q.sum(), (angular, descriptor.c_spin), allow_unused=True)
+    assert grad_ang is None
+    assert torch.count_nonzero(grad_cspin) > 0
+    assert not hasattr(descriptor, 'radial_mix')
 
 
 @pytest.mark.parametrize('soc,order,lmax,compress', [(1,2,2,3),(1,4,4,1),(0,4,4,1)])
@@ -119,9 +122,9 @@ def test_radial_contraction_matches_reference_through_second_derivatives(
     descriptor = descriptor.to(device=device, dtype=dtype)
     args = tuple(x.to(device=device, dtype=dtype if x.is_floating_point() else x.dtype)
                  if isinstance(x, torch.Tensor) else x for x in args)
-    for index in (0,3,6):
+    for index in (0, 3):
         args[index].requires_grad_()
-    inputs = (args[0],args[3],args[6],*descriptor.parameters())
+    inputs = (args[0], args[3], *descriptor.parameters())
 
     def evaluate():
         q = descriptor(*args)

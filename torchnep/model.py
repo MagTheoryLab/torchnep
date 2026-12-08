@@ -199,6 +199,8 @@ class NEPModel(nn.Module):
         self.spin_descriptor = None
         self.spin_dim = 0
         if self.spin_mode:
+            act = self.spin_dof_type_active.bool()
+            pair_mask = act[:, None] | act[None, :]
             self.spin_descriptor = MagneticPolynomialDescriptor(
                 spin_compress=self.spin_compress,
                 spin_l_max=self.spin_l_max[0],
@@ -207,6 +209,9 @@ class NEPModel(nn.Module):
                 basis_size_radial=self.spin_basis_size[0],
                 cutoff_radial=self.spin_cutoff[0],
                 n_max_angular=self.n_max_angular,
+                num_types=self.num_types,
+                pair_mask=pair_mask,
+                defer_c_spin_init=True,
             )
             self.spin_dim = self.spin_descriptor.dim
         self.dim = self.struct_dim + self.spin_dim
@@ -229,6 +234,10 @@ class NEPModel(nn.Module):
             FittingNet(self.dim, self.num_neurons)
             for _ in range(self.num_types)
         ])
+        # Finalize independent c_spin after structural c_param and fitting_nets
+        # so RNG order for shared parameters is preserved.
+        if self.spin_mode:
+            self.spin_descriptor.init_c_spin(scale=0.35)
         # One shared output bias (GPUMD convention: single common b1)
         self.b1 = nn.Parameter(torch.tensor(0.0))
 
@@ -280,6 +289,7 @@ class NEPModel(nn.Module):
         if self.spin_mode:
             signature["spin"] = {
                 "version": self.spin_version,
+                "radial": "independent",
                 "order": self.spin_order,
                 "compress": self.spin_compress,
                 "l_max": self.spin_l_max[0],
@@ -964,7 +974,13 @@ def slim_model(model: NEPModel, keep_type_names: List[str]) -> NEPModel:
         new_model.c_param_2.data.copy_(model.c_param_2.data[ix][:, ix])
         if new_model.c_param_3 is not None:
             new_model.c_param_3.data.copy_(model.c_param_3.data[ix][:, ix])
-        for target, source in zip(spin_projection_parameters(new_model), spin_projection_parameters(model)):
-            target.copy_(source)
+        if model.spin_mode:
+            new_model.spin_descriptor.c_spin.data.copy_(
+                model.spin_descriptor.c_spin.data[ix][:, ix])
+            new_model.spin_descriptor.weights.data.copy_(
+                model.spin_descriptor.weights.data)
+            new_model.spin_descriptor.center_mix.data.copy_(
+                model.spin_descriptor.center_mix.data)
+            new_model.spin_descriptor._pair_mask.copy_(model.spin_descriptor._pair_mask[ix][:, ix])
 
     return new_model

@@ -13,13 +13,13 @@ train_nep("nep.in", "train.xyz", output_dir="output")
 最高支持 236 个磁坐标和 339 个总坐标。
 [独立 GPUMD c516 数值基准](../../tests/data/spin_c516/README.md)记录了基准提交和覆盖范围。
 
-角向结构系数在 spin cutoff 下重新求值，再经共享径向混合、路径权重和中心
+每个有序元素对和压缩通道在 spin cutoff 下使用独立径向系数，再经路径权重和中心
 primitive 混合构建张量密度。SOC 使用实 CG 耦合；非 SOC 保留空间与自旋
 乘积扇区。输出包括局域偶数阶标量、偶标量密度以及各扇区的归一化平方范数。
 阶数控制 primitive 的自旋多项式次数，不是能量的体阶，也不保证通道前缀。
 
 `spin_type Fe` 表示只有 Fe 有独立自旋；其它元素输入自旋按零处理，仍提供几何
-环境。`spin_basis_size` 默认跟随结构角向 `basis_size`，只能设置相同值。
+环境。`spin_basis_size` 默认跟随结构角向 `basis_size`，可独立设为 0–12。
 `spin_cutoff` 默认跟随结构径向 cutoff，可按元素设置，不能超过结构径向 cutoff。
 零自旋时保留 degree-zero 几何通道；自旋导数仍有限。
 

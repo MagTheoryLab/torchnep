@@ -124,6 +124,24 @@ def compute_spin_wall(spins, atom_types, hi_s, hi_k, lo_s, lo_k):
     return e_hi + e_lo, mf_hi + mf_lo
 
 
+def spin_radial_dct_basis(num_channels, num_basis, scale=1.0):
+    """DCT rows for initial Chebyshev coefficients. Rows repeat if channels exceed basis size."""
+    channels = int(num_channels)
+    basis_count = int(num_basis)
+    modes = min(2 * channels, basis_count)
+    base = np.zeros((channels, basis_count), dtype=np.float64)
+    offset = modes - min(channels, modes)
+    c0 = math.sqrt(1.0 / modes) * float(scale)
+    ck = math.sqrt(2.0 / modes) * float(scale)
+    for c in range(channels):
+        m = offset + (c % modes)
+        theta = math.pi * (m + 0.5) / modes
+        base[c, 0] = c0
+        for k in range(1, modes):
+            base[c, k] = ck * math.cos(k * theta)
+    return base
+
+
 def normalize_spin_config(config, *, allow_wall_auto=True):
     config = dict(config)
     config.setdefault("_explicit", set(config))
@@ -166,10 +184,10 @@ def normalize_spin_config(config, *, allow_wall_auto=True):
     basis = config.get("spin_basis_size", config["basis_size_angular"])
     if isinstance(basis, (list, tuple)):
         if len(basis) != 2 or basis[1] != 0:
-            raise ValueError("spin_basis_size must equal angular basis_size")
+            raise ValueError("spin_basis_size must be a single integer in [0, 12]")
         basis = basis[0]
-    if basis != config["basis_size_angular"]:
-        raise ValueError("spin_basis_size must equal angular basis_size")
+    if not isinstance(basis, int) or not 0 <= basis <= 12:
+        raise ValueError("spin_basis_size must be an integer in [0, 12]")
     config["spin_basis_size"] = [basis, 0]
     cutoffs = config.get("spin_cutoff_by_type", config.get("spin_cutoff", [config["cutoff_radial"]]))
     config["spin_cutoff_by_type"] = normalize_spin_cutoff(cutoffs, config["num_types"])
@@ -267,7 +285,7 @@ def spin_projection_parameters(model):
     if not model.spin_mode:
         return ()
     descriptor = model.spin_descriptor
-    return descriptor.radial_mix, descriptor.weights, descriptor.center_mix
+    return descriptor.c_spin, descriptor.weights, descriptor.center_mix
 
 
 def spin_projection_size(model):
@@ -311,7 +329,7 @@ def read_nep_model(path):
     spin = fields.get("model") == ["nep_spin"]
     if spin:
         required |= {"spin_version", "spin_basis_size", "spin_l_max", "spin_compress", "spin_cutoff", "spin_order", "spin_soc", "spin_scaler", "energy_reference"}
-    optional = {"zbl", "energy_reference"} | ({"spin_type", "spin_wall"} if spin else set())
+    optional = {"zbl", "energy_reference"} | ({"spin_type", "spin_wall", "spin_wall_low", "spin_wall_high", "spin_radial"} if spin else set())
     if required - fields.keys() or fields.keys() - required - optional:
         raise ValueError("missing or unknown model metadata: " + str(sorted((required-fields.keys()) | (fields.keys()-required-optional))))
     if fields["format_version"] != ['1'] or fields["model"] not in (['nep'], ['nep_spin']):
@@ -346,6 +364,18 @@ def read_nep_model(path):
         config['spin_cutoff'] = list(map(float, fields['spin_cutoff']))
     if 'spin_type' in fields:
         config['spin_type'] = fields['spin_type']
+    if 'spin_radial' in fields:
+        if fields['spin_radial'] != ['independent']:
+            raise ValueError("unknown spin_radial layout")
+        config['_independent_spin_radial'] = True
+    if 'spin_wall_low' in fields or 'spin_wall_high' in fields:
+        if 'spin_wall' in fields:
+            raise ValueError("mixed spin_wall model fields")
+        width = 2 * config['num_types']
+        low, high = (fields.get(name, ['0'] * width) for name in ('spin_wall_low', 'spin_wall_high'))
+        if len(low) != width or len(high) != width:
+            raise ValueError("model spin walls require two values per side per element")
+        fields['spin_wall'] = [v for i in range(0, width, 2) for v in low[i:i+2] + high[i:i+2]]
     if 'spin_wall' in fields:
         config['spin_wall'] = fields['spin_wall']
     baseline = np.asarray(fields.get('energy_reference', [0]*int(header[1])), dtype=np.float64)
@@ -376,7 +406,8 @@ def load_nep_weights(model, path, *, allow_spin_wall_mismatch=False):
         'zbl': model.zbl, 'typewise_cutoff_zbl_factor': model.zbl_typewise_factor,
     }
     if model.spin_mode:
-        expected.update(spin_version=1, spin_compress=model.spin_compress,
+        expected.update(spin_version=1, spin_basis_size=model.spin_basis_size,
+                        spin_compress=model.spin_compress,
                         spin_l_max=model.spin_l_max, spin_order=model.spin_order,
                         spin_soc=model.spin_soc, spin_cutoff_by_type=model.spin_cutoff_by_type)
         if not allow_spin_wall_mismatch:
@@ -393,23 +424,49 @@ def load_nep_weights(model, path, *, allow_spin_wall_mismatch=False):
     lmax = [lmax[0]] + [int(value > 0) for value in lmax[1:]]
     if lmax != [model.l_max_3b, model.has_q_222, model.has_q_1111, model.has_q_112, model.has_q_123, model.has_q_233, model.has_q_134]:
         raise ValueError('l_max does not match target config')
-    tensors = []
+    base_tensors = []
     for net in model.fitting_nets:
-        tensors.extend((net.w0.T, net.b0, net.w1))
-    tensors.extend((model.b1, model.c_param_2))
+        base_tensors.extend((net.w0.T, net.b0, net.w1))
+    base_tensors.extend((model.b1, model.c_param_2))
     if model.c_param_3 is not None:
-        tensors.append(model.c_param_3)
-    tensors.extend(spin_projection_parameters(model))
+        base_tensors.append(model.c_param_3)
+    spin_tensors = list(spin_projection_parameters(model))
+    tensors = base_tensors + spin_tensors
     values = blocks['parameters']
-    if values.size != sum(t.numel() for t in tensors) or blocks['q_scaler'].size != model.dim:
+    indep_count = sum(t.numel() for t in tensors)
+    legacy_radial_count = (
+        (model.n_max_angular + 1) * model.spin_compress
+        if model.spin_mode else 0
+    )
+    legacy_count = (
+        indep_count - model.spin_descriptor.c_spin.numel() + legacy_radial_count
+        if model.spin_mode else -1
+    )
+    is_legacy = model.spin_mode and not config.get('_independent_spin_radial', False)
+    if is_legacy and model.spin_basis_size[0] != model.basis_size_angular:
+        raise ValueError("shared spin radial layout requires matching angular basis_size")
+    count = legacy_count if is_legacy else indep_count
+    if values.size != count or blocks['q_scaler'].size != model.dim:
         raise ValueError('incorrect parameters or q_scaler block count')
-    # Validate all metadata and counts before mutating the target.
+    if is_legacy:
+        offset = sum(t.numel() for t in base_tensors)
+        angular = values[offset-model.c_param_3.numel():offset].reshape(model.c_param_3.shape)
+        mix = values[offset:offset+legacy_radial_count].reshape(model.n_max_angular + 1, model.spin_compress)
+        radial = np.einsum("ijak,ac->ijck", angular, mix)
+        if not np.isfinite(radial).all() or np.any(np.abs(radial) > torch.finfo(model.spin_descriptor.c_spin.dtype).max):
+            raise ValueError("shared spin radial coefficients overflow the target dtype")
+        values = np.concatenate((values[:offset], radial.ravel(), values[offset+legacy_radial_count:]))
     with torch.no_grad():
         offset = 0
         for tensor in tensors:
             size = tensor.numel()
             tensor.copy_(torch.as_tensor(values[offset:offset+size].copy(), dtype=tensor.dtype, device=tensor.device).reshape(tensor.shape))
             offset += size
+        if model.spin_mode:
+            desc = model.spin_descriptor
+            active = model.spin_dof_type_active
+            active_pairs = active[:, None] | active[None, :]
+            desc._pair_mask.copy_((active_pairs | desc.c_spin.ne(0).any(dim=(-1, -2)))[:, :, None, None])
         model.q_scaler.copy_(torch.as_tensor(blocks['q_scaler'], dtype=model.q_scaler.dtype, device=model.q_scaler.device))
         model.energy_baseline.copy_(torch.as_tensor(baseline, dtype=model.energy_baseline.dtype, device=model.energy_baseline.device))
 
@@ -432,7 +489,7 @@ def save_nep_model(model, path, max_radial, max_angular):
             line += f' {model.zbl_typewise_factor:.17g}'
         lines.append(line)
     if model.spin_mode:
-        lines.extend(['spin_version 1', f'spin_basis_size {model.spin_basis_size[0]}',
+        lines.extend(['spin_version 1', 'spin_radial independent', f'spin_basis_size {model.spin_basis_size[0]}',
                       f'spin_l_max {model.spin_l_max[0]}', f'spin_compress {model.spin_compress}',
                       f'spin_order {model.spin_order}', f'spin_soc {model.spin_soc}', 'spin_scaler 1',
                       'spin_cutoff ' + ' '.join(map(str, model.spin_cutoff_by_type)),
@@ -446,7 +503,9 @@ def save_nep_model(model, path, max_radial, max_angular):
     tensors.extend((model.b1, model.c_param_2))
     if model.c_param_3 is not None:
         tensors.append(model.c_param_3)
-    tensors.extend(spin_projection_parameters(model))
+    if model.spin_mode:
+        desc = model.spin_descriptor
+        tensors.extend((desc._effective_c_spin(), desc.weights, desc.center_mix))
     lines.append('@ parameters ' + str(sum(t.numel() for t in tensors)))
     for tensor in tensors:
         lines.extend(f'{value:.17g}' for value in tensor.detach().cpu().reshape(-1).tolist())
