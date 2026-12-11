@@ -131,13 +131,8 @@ class _NEPDDPShim(nn.Module):
             else:
                 # Compile the branch-free core; result assembly stays eager
                 # in the wrapper (see NEPModel._cached_core).
-                import functools
-                if model.spin_mode:
-                    from .compiled_autograd import apply_compile_patches
-                    apply_compile_patches()
-                self._compute_cached = functools.partial(
-                    model.compute_properties_cached,
-                    core_fn=torch.compile(model._cached_core, dynamic=True))
+                from .compiled_autograd import compile_cached_properties
+                self._compute_cached = compile_cached_properties(model)
         if not hasattr(self, "_compute_cached"):
             self._compute_cached = model.compute_properties_cached
 
@@ -166,7 +161,6 @@ class _NEPDDPShim(nn.Module):
             batch, need_forces=need_forces, need_virial=need_virial,
             backend=backend, include_baseline=False)
 
-from .virial import virial_for_loss, virial_for_stress
 from .train import (
     _BANNER, _AUTHOR,
     _backend_info, StreamDataStore, iter_collated,
@@ -181,7 +175,7 @@ from .train import (
     validate_resume_data_lineage,
     _save_checkpoint, _load_checkpoint,
     _restore_scheduler_state,
-    _trim_loss_log, _accumulate_true_loss_sums,
+    _trim_loss_log, _accumulate_true_loss_sums, _batch_objective,
     _load_finetune_weights, _read_resume_metadata,
     _make_optimizer, _make_lr_scheduler, _scheduler_step,
     _compile_check, _quiet_compile_logs, _maybe_enable_tf32,
@@ -192,6 +186,18 @@ from .train import (
 # ---------------------------------------------------------------------------
 # Sharded q_scaler
 # ---------------------------------------------------------------------------
+
+def _frame_label_counts(store, active_types):
+    """E, F, virial, magnetic-force and torque counts before shuffling."""
+    natoms = np.asarray(store.natoms, dtype=np.int64)
+    active = (np.asarray(store.type_counts) @ active_types.cpu().numpy()
+              if store.has_spin else np.zeros_like(natoms))
+    return np.column_stack((
+        store.has_energy_flag, natoms * store.has_forces_flag,
+        store.has_virial_flag, active * store.has_mforces_flag,
+        active * store.has_tau_flag,
+    ))
+
 
 @torch.no_grad()
 def _compute_q_scaler_sharded(model, data_store, batch_size=1000,
@@ -1385,6 +1391,10 @@ def train_nep_sharded(
         valid_store.set_energy_reference(raw_model.energy_baseline)
 
     n_local = data_store.n
+    frame_counts = _frame_label_counts(data_store, raw_model.spin_dof_type_active)
+    batch_objective = _batch_objective
+    if compile_on and raw_model.spin_mode:
+        batch_objective = torch.compile(_batch_objective, dynamic=True)
     # has_forces / has_virial are recomputed per-epoch inside the loop using
     # the CURRENT stage's weights — so a stage-1 weight of 0 can still enable
     # computation in stage 2 (and vice versa). Do NOT latch them here.
@@ -1486,10 +1496,9 @@ def train_nep_sharded(
             g.manual_seed(run_seed + epoch * world_size + rank)
             perm = torch.randperm(n_local, generator=g).tolist()
 
-            # Device-side accumulators, fetched (and all-reduced) once per
-            # epoch — see train_nep. Layout: E/F/V/stress/M/Tau sums,
-            # E/F/V/M/Tau counts, and the signed E residual.
-            acc = torch.zeros(13, dtype=torch.float64, device=dev)
+            # Reduce the batch statistics once per epoch. Spin uses the two
+            # offset-fit sums here and computes its errors with frozen weights.
+            acc = torch.zeros(2 if raw_model.spin_mode else 9, dtype=torch.float64, device=dev)
             max_gn_t = torch.zeros((), dtype=dtype, device=dev)
             n_bad_t = torch.zeros((), dtype=dtype, device=dev)
 
@@ -1588,6 +1597,13 @@ def train_nep_sharded(
                 )
             else:
                 response_batches = []
+            # Every rank already knows its shuffled batch membership, including
+            # masked padding. Reduce the five denominators for every step at once.
+            counts = np.add.reduceat(frame_counts[perm], np.arange(0, n_local, batch_size), axis=0)
+            counts *= (True, has_forces, has_virial, has_mforces, has_tau)
+            global_counts = torch.as_tensor(counts, device=dev)
+            dist.all_reduce(global_counts)
+            global_counts = global_counts.clamp_min_(1).to(dtype)
             for batch_index, batch in enumerate(
                     iter_collated(data_store, batch_indices)):
 
@@ -1597,125 +1613,11 @@ def train_nep_sharded(
                                has_forces, has_virial,
                                has_mforces, has_tau, train_backend)
 
-                e_pa_pred = result["Etot"] / batch["natoms"]
-                e_pa_ref = batch["energy_residual"] / batch["natoms"]
-                active = (
-                    raw_model.spin_dof_type_active[batch["atom_types"]]
-                    if has_mforces or has_tau else None)
-                if has_mforces:
-                    m_diff = result["mforces"] - batch["mforces"]
-                    m_mask = batch["mforce_mask"] & active
-                else:
-                    m_diff = None
-                    m_mask = None
-                t_mask = batch["tau_mask"] & active if has_tau else None
-                emf = batch["energy_mask"].to(dtype)
-                fmf = (batch["force_mask"].to(dtype).unsqueeze(-1)
-                       if has_forces else None)
-                vmf = (batch["virial_mask"].to(dtype).unsqueeze(-1)
-                       if has_virial else None)
-                mmf = (m_mask.to(dtype).unsqueeze(-1)
-                       if m_mask is not None else None)
-                tmf = (t_mask.to(dtype).unsqueeze(-1)
-                       if t_mask is not None else None)
-
-                # --- DDP-correct normalisation --------------------------
-                # DDP averages gradients by world_size. If each rank used a
-                # plain local .mean() loss, the implicit per-rank n_local in
-                # the denominator leaks into the global gradient (only
-                # equivalent to single-card global mean when all n_local are
-                # equal — which is NOT the case here because frames have
-                # different atom counts).
-                # Fix: each rank computes SUM-of-squared-errors, and we divide
-                # by the GLOBAL count (all-reduced per batch). The * world_size
-                # factor cancels DDP's /world_size averaging — giving a true
-                # global-mean loss regardless of how atoms are sharded.
-                # Counts stay DEVICE tensors end to end (the all_reduce and
-                # the divisions are stream-ordered) — fetching them per batch
-                # would drain the compute stream every step. Loss and metric
-                # terms are likewise branchless masked sums; the scalars are
-                # read back together after the grad-norm guard's sync, where
-                # they cost nothing.
-                counts = torch.stack([
-                    emf.sum(),
-                    fmf.sum() if fmf is not None else emf.new_zeros(()),
-                    vmf.sum() if vmf is not None else emf.new_zeros(()),
-                    mmf.sum() if mmf is not None else emf.new_zeros(()),
-                    tmf.sum() if tmf is not None else emf.new_zeros(()),
-                ]).to(torch.float64)
-                dist.all_reduce(counts)
-                cg = counts.clamp(min=1.0).to(dtype)
-                ws = float(world_size)
-
-                # A padding-only local batch can have every supervision mask
-                # cleared.  Keep a zero-valued dependency on the DDP forward
-                # so backward still arms and completes the same reducer hooks
-                # on every rank; an independent scalar would have no grad_fn
-                # and leave peers blocked in their gradient all-reduce.
-                loss = result["Etot"].sum() * 0.0
-                m_le = m_resid = m_lf = m_lv = m_ls = None
-                m_lm = m_lt = None
-
-                if batch["has_e"]:
-                    de = (e_pa_pred - e_pa_ref) * emf
-                    de_squared = de.square()
-                    energy_sse = (de_squared * batch["energy_loss_weight"]).sum()
-                    loss = loss + cur_pref_e * energy_sse * ws / cg[0]
-                    m_le = (de_squared * batch["energy_weight"]).sum()
-                    m_resid = (de * batch["energy_weight"]).sum()
-
-                if fmf is not None and batch["has_f"]:
-                    df = (result["forces"] - batch["forces"]) * fmf
-                    # 3 components per atom -> divide by (3 * n_f_g)
-                    loss = loss + cur_pref_f * (df ** 2).sum() * ws / (3.0 * cg[1])
-                    m_lf = (df ** 2).sum() / 3.0
-
-                if (vmf is not None and batch["has_v"] and "virial" in result
-                        and batch["virial"].shape[1] == 9):
-                    na = batch["natoms"].unsqueeze(-1)
-
-                    def _v_pred_pa(res):
-                        v_sys = torch.zeros(batch["num_structures"], 9,
-                                            dtype=dtype, device=dev)
-                        si = batch["struct_idx"].unsqueeze(-1).expand_as(
-                            res["virial"])
-                        v_sys.scatter_add_(0, si, res["virial"])
-                        return virial_for_loss(
-                            v_sys, raw_model.spin_mode
-                        ) / na
-                    v_pred_pa = _v_pred_pa(result)
-                    v_ref_pa = virial_for_loss(
-                        batch["virial"], raw_model.spin_mode
-                    ) / na
-                    dv = (v_pred_pa - v_ref_pa) * vmf
-                    v_sse = dv.square().sum()
-                    n_vcomp = dv.shape[1]
-                    m_lv = v_sse / n_vcomp
-                    loss = loss + cur_pref_v * v_sse * ws / (n_vcomp * cg[2])
-                    # Stress (eV/A**3) = virial_total / V. Sign cancels in MSE.
-                    # clamp: masked-out frames may carry volume 0 — their
-                    # contribution is already zeroed by the mask factor.
-                    scale = (batch["natoms"]
-                             / batch["volumes"].clamp(min=1e-9)).unsqueeze(-1)
-                    s_diff = virial_for_stress(dv, raw_model.spin_mode)
-                    m_ls = (s_diff * scale).square().sum() / s_diff.shape[1]
-
-                if mmf is not None and batch["has_m"]:
-                    masked_m_diff = m_diff * mmf
-                    sum_sq_m = masked_m_diff.square().sum()
-                    loss = loss + (
-                        cur_pref_m * sum_sq_m * ws / (3 * cg[3])
-                    )
-                    m_lm = sum_sq_m / 3
-
-                if tmf is not None and batch["has_tau"]:
-                    t_diff = (result["tau"] - batch["tau"]) * tmf
-                    sum_sq_t = t_diff.square().sum()
-                    tau_dof = 2 if raw_model.spin_mode == 1 else 3
-                    loss = loss + (
-                        cur_pref_tau * sum_sq_t * ws / (tau_dof * cg[4])
-                    )
-                    m_lt = sum_sq_t / tau_dof
+                cg = global_counts[batch_index]
+                loss, metrics = batch_objective(
+                    batch, result, raw_model.spin_mode, raw_model.spin_dof_type_active,
+                    (cur_pref_e, cur_pref_f, cur_pref_v, cur_pref_m, cur_pref_tau),
+                    has_forces, has_virial, has_mforces, has_tau, cg, world_size)
 
                 joint_response = []
                 if response_batches:
@@ -1781,27 +1683,7 @@ def train_nep_sharded(
                         and epoch >= swa_start):
                     swa_model.update_parameters(raw_model)
 
-                zero64 = acc.new_zeros(())
-                acc += ok_f * torch.stack([
-                    m_le.double() if m_le is not None else zero64,
-                    m_lf.double() if m_lf is not None else zero64,
-                    m_lv.double() if m_lv is not None else zero64,
-                    m_ls.double() if m_ls is not None else zero64,
-                    m_lm.double() if m_lm is not None else zero64,
-                    m_lt.double() if m_lt is not None else zero64,
-                    (batch["energy_mask"].sum().double()
-                     if m_le is not None else zero64),
-                    (batch["force_mask"].sum().double()
-                     if m_lf is not None else zero64),
-                    (batch["virial_mask"].sum().double()
-                     if m_lv is not None else zero64),
-                    (m_mask.sum().double()
-                     if m_lm is not None else zero64),
-                    (t_mask.sum().double()
-                     if m_lt is not None else zero64),
-                    m_resid.double() if m_resid is not None else zero64,
-                    (batch["energy_weight"] * batch["energy_mask"]).sum().double(),
-                ])
+                acc += ok_f * metrics
                 max_gn_t = torch.maximum(
                     max_gn_t, torch.nan_to_num(gn_t, 0.0, 0.0, 0.0))
 
@@ -1810,9 +1692,8 @@ def train_nep_sharded(
             dist.all_reduce(acc)
             dist.all_reduce(max_gn_t, op=dist.ReduceOp.MAX)
             dist.all_reduce(n_bad_t, op=dist.ReduceOp.MAX)
-            (sum_le, sum_lf, sum_lv, sum_ls, sum_lm, sum_lt,
-             sum_e_structs, sum_f_atoms, sum_v_structs,
-             sum_m_atoms, sum_t_atoms, sum_e_resid, sum_e_weight) = acc.tolist()
+            stats = acc.tolist()
+            sum_e_resid, sum_e_weight = stats[-2:]
             max_gn = float(max_gn_t)
             if is_main and int(n_bad_t):
                 _log(f"  warning: {int(n_bad_t)} step(s) skipped this epoch "
@@ -1830,22 +1711,6 @@ def train_nep_sharded(
             # consistent with rmse_{e,f,v}: avg_loss == \Sigma pref_X * MSE_X
             # where each MSE_X aggregates over all samples in the epoch.
             from .constants import EV_PER_A3_TO_GPa
-            mse_e = sum_le / max(sum_e_structs, 1)
-            mse_f = sum_lf / max(sum_f_atoms, 1) if sum_lf > 0 else 0.0
-            mse_v = sum_lv / max(sum_v_structs, 1) if sum_lv > 0 else 0.0
-            mse_s = sum_ls / max(sum_v_structs, 1) if sum_ls > 0 else 0.0
-            mse_m = sum_lm / max(sum_m_atoms, 1) if sum_lm > 0 else 0.0
-            mse_t = sum_lt / max(sum_t_atoms, 1) if sum_lt > 0 else 0.0
-            avg_loss = (cur_pref_e * mse_e + cur_pref_f * mse_f
-                        + cur_pref_v * mse_v + cur_pref_m * mse_m
-                        + cur_pref_tau * mse_t)
-            rmse_e = np.sqrt(mse_e)                           # eV/atom
-            rmse_f = np.sqrt(mse_f)                           # eV/A
-            rmse_v = np.sqrt(mse_v)                           # eV/atom
-            rmse_s_gpa = np.sqrt(mse_s) * EV_PER_A3_TO_GPa    # GPa
-            rmse_m = np.sqrt(mse_m)                           # eV/muB
-            rmse_t = np.sqrt(mse_t)                           # eV
-
             # Magnetic-force and torque losses are derivatives with respect
             # to spin coordinates. As in train_nep, use one frozen-weight
             # pass for the epoch metric/scheduler/best gate instead of mixing
@@ -1859,6 +1724,15 @@ def train_nep_sharded(
                      cur_pref_m, cur_pref_tau),
                     fit_energy_offset=True)
                 rmse_s_gpa = rmse_s * EV_PER_A3_TO_GPa
+            else:
+                (sum_le, sum_lf, sum_lv, sum_ls, n_e, n_f, n_v, _, _) = stats
+                mse_e = sum_le / max(n_e, 1)
+                mse_f = sum_lf / max(n_f, 1)
+                mse_v = sum_lv / max(n_v, 1)
+                avg_loss = cur_pref_e * mse_e + cur_pref_f * mse_f + cur_pref_v * mse_v
+                rmse_e, rmse_f, rmse_v = np.sqrt([mse_e, mse_f, mse_v])
+                rmse_s_gpa = np.sqrt(sum_ls / max(n_v, 1)) * EV_PER_A3_TO_GPa
+                rmse_m = rmse_t = 0.0
 
             response_metric = None
             if in_stage2 and response_store is not None:

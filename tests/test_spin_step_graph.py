@@ -1,0 +1,118 @@
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+import torch
+
+from torchnep.cuda_step_graph import SpinStepGraph
+
+
+@pytest.mark.parametrize("ineligible", [None, "short", "missing", "empty", "outlier", "contrast"])
+def test_graph_requires_uniform_labels_and_nonempty_similar_batches(ineligible):
+    counts = np.full(65, 4)
+    store = SimpleNamespace(n=65, n_energy=65, n_forces=0, n_virial=65, n_mforces=65, n_tau=0,
+                            _nat=counts, _nrad=counts, _nang=counts, _nspin=counts.copy(),
+                            _rc_r=4.0, _rc_a=3.0, contrast_specs=None)
+    batches = [list(range(i, min(i + 2, 65))) for i in range(0, 65, 2)]
+    if ineligible == "short":
+        batches = batches[:10]
+    if ineligible == "missing":
+        store.n_virial -= 1
+    if ineligible == "empty":
+        store._nspin[-1] = 0
+    if ineligible == "outlier":
+        store._nspin[-1] = 30
+    if ineligible == "contrast":
+        store.contrast_specs = [None] * 65
+    graph = SpinStepGraph.for_epoch(store, batches, 4.0)
+    assert (graph is None) == (ineligible is not None)
+    if graph is not None:
+        assert graph.atoms > 8
+        assert graph.structures == 3
+        assert graph.edges["spin"] >= 8
+
+@pytest.mark.parametrize("mode", ["reuse", "budget", "allocation", "single_pass"])
+def test_frozen_inputs_reuse_or_stream_all_batches(monkeypatch, mode):
+    graph = SpinStepGraph.__new__(SpinStepGraph)
+    graph.store = SimpleNamespace(device=torch.device("cpu"), _frozen_inputs=None)
+    graph.layout, graph.sizes, graph.flags = {}, {}, {}
+    batches = [{torch.float32: torch.tensor([float(i)]), torch.int64: torch.tensor([i])}
+               for i in range(3)]
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda device: (8 if mode=="budget" else 1024,2048))
+    allocate = torch.empty
+    def alloc(*args, **kwargs):
+        if mode == "allocation" and kwargs["dtype"] == torch.int64:
+            raise torch.cuda.OutOfMemoryError("fragmented")
+        return allocate(*args, **kwargs)
+    monkeypatch.setattr(torch, "empty", alloc)
+    output = list(graph.frozen_batches(iter(batches), 3, 16, mode != "single_pass"))
+    for got, expected in zip(output, batches):
+        for dtype in expected:
+            torch.testing.assert_close(got[dtype], expected[dtype])
+    if mode == "reuse":
+        assert graph.store._frozen_inputs is not None
+        again = list(graph.frozen_batches(iter(()), 3, 16, False))
+        assert len(again)==3
+        for got, cached in zip(again, output):
+            assert got[torch.float32].data_ptr() == cached[torch.float32].data_ptr()
+        assert list(graph.frozen_batches(iter(batches), 3, 8, False)) == batches
+    else:
+        assert graph.store._frozen_inputs is None
+        assert all(x is y for x,y in zip(output,batches))
+
+
+@pytest.mark.parametrize("real_edges", [0, 220, 250, 256])
+def test_staged_padding_balances_isolated_self_edges(monkeypatch, real_edges):
+    store = SimpleNamespace(_rc_r=4.0, _rc_a=3.0,
+                            _DEVICE_KEYS=("pair_i_rad", "pair_j_rad"), _SPIN_DEVICE_KEYS=())
+    totals = [np.array([3])] + [np.array([256])] * 3
+    graph = SpinStepGraph(store, totals, 1, 4.0)
+    edge = torch.arange(real_edges)
+    batch = dict(N=3, pair_i_rad=edge % 3, pair_j_rad=(edge + 1) % 3,
+                 has_e=True, has_f=True, has_v=True, has_m=True, has_tau=True)
+
+    # Inspect the packed CPU layout on hosts with and without a CUDA device.
+    allocate = torch.empty
+    def host_empty(*args, **kwargs):
+        kwargs.pop("pin_memory", None)
+        return allocate(*args, **kwargs)
+    monkeypatch.setattr(torch, "empty", host_empty)
+    packed = graph.stage(batch)
+    tails = []
+    for key in ("pair_i_rad", "pair_j_rad"):
+        dtype, offset, size, shape = graph.layout[key]
+        indices = packed[dtype].narrow(0, offset, size).view(shape)
+        torch.testing.assert_close(indices[:real_edges], batch[key])
+        tails.append(indices[real_edges:])
+    torch.testing.assert_close(tails[0], tails[1])
+    counts = torch.bincount(tails[0], minlength=graph.atoms)
+    assert len(counts) == graph.atoms and not counts[:batch["N"]].any()
+    dummy = counts[batch["N"]:]
+    assert dummy.max() - dummy.min() <= 1
+
+
+@pytest.mark.parametrize("change", [None, "pair_i", "pair_j", "rij", "cutoff"])
+def test_graph_only_shares_identical_spin_edges(change):
+    from torchnep.train import StreamDataStore
+
+    config = dict(spin_mode=True, type_names=["Fe"], cutoff_radial=4., cutoff_angular=3.,
+                  basis_size_radial=2, basis_size_angular=2, l_max=[2])
+    frame = dict(natoms=2, atom_types=np.zeros(2, dtype=np.int64), spins=np.ones((2, 3)))
+    for kind in ("rad", "ang", "spin"):
+        frame["pair_i_" + kind] = np.array([0, 1])
+        frame["pair_j_" + kind] = np.array([1, 0])
+        frame["rij_" + kind] = np.array([[1., 0., 0.], [-1., 0., 0.]])
+    if change in ("pair_i", "pair_j", "rij"):
+        key = change + "_spin"
+        frame[key] = frame[key][::-1].copy()
+    store = StreamDataStore([frame], torch.device("cpu"), torch.float32, config)
+    graph = SpinStepGraph(store, [np.array([2])] * 4, 1, 3.5 if change == "cutoff" else 4.)
+    assert graph.shared_edges == (change is None)
+    graph.stage = lambda batch: batch
+    packed = store._assemble_cpu([0], graph)
+    ordinary = store._assemble_cpu([0])
+    for prefix in ("pair_i", "pair_j", "rij"):
+        spin = prefix + "_spin"
+        assert (spin not in packed) == graph.shared_edges
+        actual = packed[prefix + "_rad"] if graph.shared_edges else packed[spin]
+        torch.testing.assert_close(actual, ordinary[spin])

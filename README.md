@@ -224,6 +224,37 @@ contended gradient atomics at low element counts. On CUDA, lattice and spin
 harmonics through L4 use fused polynomial evaluation and analytic derivatives.
 CPU, higher lattice orders and compiled force tracing retain the tensor reference.
 
+### Compiled spin training throughput
+
+On a single CUDA GPU, eligible FP32 Stage 1 batches use CUDA Graph replay for
+optimizer updates and frozen-weight evaluation. Padding edges are distributed
+among masked atoms to reduce contention. When radial and spin neighbor lists
+match exactly, both share the same input buffers and force/virial accumulation.
+Fixed-order evaluation batches can also stay on the GPU between epochs. Each
+cache allocation is limited to a quarter of the available device memory, with
+streaming as the fallback.
+
+The following measurements used the public `train_nep` entry point on one Sai
+V100-SXM2-16GB with PyTorch 2.13.0+cu126. The baseline was `dc60eed` with
+compiled spin basis preparation. Both versions used the same nine-element SOC
+model (three spin radial channels, L2, order 2), FP32, seed 17, and batch size
+16 for training and evaluation. Each epoch includes all optimizer updates,
+frozen-weight evaluation on the full training set, and all 1,024 validation
+frames. The two versions ran in A–B–B–A order with profiling disabled.
+
+| Training frames | Baseline s/epoch | Optimized s/epoch | Throughput gain | Peak allocated GPU memory, baseline → optimized |
+|---:|---:|---:|---:|---:|
+| 8,192 | 6.50 | 2.50 | 2.60× | 0.39 → 1.09 GiB |
+| 30,625 | 24.10 | 8.65 | 2.79× | 0.40 → 3.85 GiB |
+
+Each time is the median of six observations from epochs 2–4 of two runs.
+For 30,625 frames, four epochs including startup and final prediction output
+took 191–207 s for the baseline and 152–173 s for the optimized version,
+with native extensions preloaded. After four epochs, all five validation
+outputs passed the comparison. Across the 29,669 validation atoms, the
+force and magnetic-force component RMS differences for the larger training
+set were 2.83 × 10⁻⁷ eV/Å and 7.29 × 10⁻⁸ eV/μB.
+
 ### Training hyperparameters
 
 | Parameter | Default | Description |

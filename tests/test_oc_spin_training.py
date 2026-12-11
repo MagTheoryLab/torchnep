@@ -561,3 +561,62 @@ def test_generator_curve_group_replication_and_batch_packing_are_invariant():
                 torch.arange(index.numel()), groups[index])
         torch.testing.assert_close(
             packed, full, rtol=1.0e-12, atol=1.0e-12)
+
+
+def test_frozen_spin_metrics_ignore_missing_labels_and_inactive_atoms():
+    from torchnep.train import _batch_evaluation_sums
+
+    # Frame 0 has two atoms; only the first has an active spin. Frame 1
+    # carries no labels, including a zero volume and non-finite targets.
+    dtype = torch.float64
+    frame_mask = torch.tensor([True, False])
+    atom_mask = torch.tensor([True, True, False])
+    vector = torch.tensor([[1., 2., 3.], [3., 2., 1.], [0., 0., 0.]], dtype=dtype)
+    target = torch.zeros_like(vector)
+    target[-1] = float('nan')
+    virial_target = torch.zeros(2, 9, dtype=dtype)
+    virial_target[1] = float('nan')
+    batch = dict(
+        natoms=torch.tensor([2., 1.], dtype=dtype),
+        struct_idx=torch.tensor([0, 0, 1]), atom_types=torch.tensor([0, 1, 0]),
+        energy=torch.tensor([4., float('nan')], dtype=dtype),
+        energy_weight=torch.tensor([2., float('nan')], dtype=dtype),
+        volumes=torch.tensor([4., 0.], dtype=dtype), energy_mask=frame_mask,
+        forces=target, force_mask=atom_mask, virial=virial_target,
+        virial_mask=frame_mask, mforces=target, mforce_mask=atom_mask,
+        tau=target, tau_mask=atom_mask)
+    result = dict(Etot=torch.tensor([6., 1.], dtype=dtype), forces=vector,
+                  virial=torch.ones(3, 9, dtype=dtype), mforces=vector, tau=vector)
+    sums = _batch_evaluation_sums(batch, result, 1, torch.tensor([True, False]),
+                                  True, True, True, True)
+    expected = [2., 28./3, 1., .25, 14./3, 7., 1, 2, 1, 1, 1, 2., 2.]
+    torch.testing.assert_close(sums, torch.tensor(expected, dtype=dtype))
+
+
+def test_sharded_spin_loss_uses_global_counts_and_keeps_padding_in_graph():
+    from torchnep.train import _batch_objective
+
+    energy = torch.tensor([3.], dtype=torch.float64, requires_grad=True)
+    mforces = torch.ones(2, 3, dtype=torch.float64, requires_grad=True)
+    result = dict(Etot=energy, mforces=mforces)
+    batch = dict(natoms=torch.tensor([2]), energy_residual=torch.tensor([1.]),
+                 energy_mask=torch.tensor([True]), has_e=True, has_m=True,
+                 energy_weight=torch.tensor([2.]), energy_loss_weight=torch.tensor([3.]),
+                 atom_types=torch.tensor([0, 1]), mforces=torch.zeros_like(mforces),
+                 mforce_mask=torch.tensor([True, True]))
+    active = torch.tensor([True, False])
+    counts = torch.tensor([4, 1, 1, 5, 1], dtype=torch.float64)
+    args = (1, active, (2., 0., 0., 3., 0.), False, False, True, False, counts, 2)
+    loss, offset = _batch_objective(batch, result, *args)
+    # Local rank contributes one labelled frame and one active magnetic atom.
+    torch.testing.assert_close(loss, loss.new_tensor(2 * (2 * 3 / 4 + 3 / 5)))
+    torch.testing.assert_close(offset, offset.new_tensor([2., 2.]))
+    assert not offset.requires_grad
+    de, dm = torch.autograd.grad(loss, (energy, mforces))
+    torch.testing.assert_close(de, de.new_tensor([3.]))
+    torch.testing.assert_close(dm, dm.new_tensor([[.8, .8, .8], [0., 0., 0.]]))
+
+    batch.update(has_e=False, has_m=False, energy_mask=torch.tensor([False]))
+    loss, offset = _batch_objective(batch, result, *args)
+    torch.testing.assert_close(torch.autograd.grad(loss, energy)[0], torch.zeros_like(energy))
+    torch.testing.assert_close(offset, torch.zeros_like(offset))

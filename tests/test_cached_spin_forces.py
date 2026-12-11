@@ -124,13 +124,12 @@ def test_general_projection_and_typewise_cutoff(soc,order,lmax,cutoffs):
 
 @pytest.mark.skipif(not torch.cuda.is_available(),reason='CUDA required')
 def test_compiled_cached_core_outputs_gradients_and_changing_shapes():
-    from torchnep.compiled_autograd import apply_compile_patches
-    apply_compile_patches()
+    from torchnep.compiled_autograd import compile_cached_properties
     model,batch = _case(device='cuda',dtype=torch.float32)
-    compiled=torch.compile(model._cached_core,dynamic=True,fullgraph=True)
-    for case in ('triclinic','large','isolated'):
+    compiled=compile_cached_properties(model,fullgraph=True)
+    for case in ('triclinic','large','zero','isolated'):
         _,batch=_case(case=case,device='cuda',dtype=torch.float32)
-        actual=model.compute_properties_cached(batch,need_virial=True,backend='mulsum',core_fn=compiled)
+        actual=compiled(batch,need_virial=True,backend='mulsum')
         expected=_raw(model,batch)
         for key in expected:torch.testing.assert_close(actual[key],expected[key],rtol=8e-4,atol=5e-5)
         ga=torch.autograd.grad(_loss(actual),tuple(model.parameters()),allow_unused=True)
@@ -408,3 +407,20 @@ def test_prediction_publish_rolls_back_after_replacement_failure(tmp_path, monke
     assert {path.name: path.read_text() for path in tmp_path.iterdir()} == {
         previous.name: "previous energy", last.name: "previous virial",
     }
+
+
+@pytest.mark.parametrize("order", ["shared", "reordered"])
+def test_matching_spin_radial_edges_and_reordered_fallback(order):
+    model, batch = _case()
+    for prefix in ("pair_i_", "pair_j_", "rij_"):
+        radial = batch[prefix + "rad"]
+        torch.testing.assert_close(batch[prefix + "spin"], radial)
+        batch[prefix + "spin"] = radial if order == "shared" else radial.flip((0,))
+    actual = model.compute_properties_cached(batch, need_virial=True, backend="mulsum")
+    expected = _raw(model, batch)
+    for key in expected:
+        torch.testing.assert_close(actual[key], expected[key], atol=3e-10, rtol=3e-9)
+    params = tuple(model.parameters())
+    for got, ref in zip(torch.autograd.grad(_loss(actual), params),
+                        torch.autograd.grad(_loss(expected), params)):
+        torch.testing.assert_close(got, ref, atol=3e-9, rtol=3e-8)

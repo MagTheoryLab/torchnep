@@ -16,7 +16,10 @@ __global__ void harmonics_kernel(
     const T* xyz, const T* coefficients, const int64_t* powers,
     const int64_t* offsets, const T* pull, const T* tangent,
     int64_t n, int channels, T* output, T* grad_xyz) {
-  const int64_t row = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+  const int64_t index = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+  // A Cartesian Jacobian has no cross-channel reduction. Adjacent threads
+  // write adjacent harmonic components of the same input vector.
+  const int64_t row = Mode == 3 ? index / channels : index;
   if (row >= n) return;
   T p[3][5];
   for (int k = 0; k < 3; ++k) {
@@ -27,7 +30,9 @@ __global__ void harmonics_kernel(
     p[k][4] = p[k][2] * p[k][2];
   }
   T gx[3] = {T(0), T(0), T(0)};
-  for (int d = 0; d < channels; ++d) {
+  const int begin = Mode == 3 ? int(index % channels) : 0;
+  const int end = Mode == 3 ? begin + 1 : channels;
+  for (int d = begin; d < end; ++d) {
     T value = T(0), jacobian[3] = {T(0), T(0), T(0)};
     T hessian_tangent[3] = {T(0), T(0), T(0)};
     for (int64_t t = offsets[d]; t < offsets[d + 1]; ++t) {
@@ -110,7 +115,8 @@ std::vector<at::Tensor> evaluate(
   auto grad = Mode == 0 ? at::Tensor() : Mode == 3
       ? at::empty({xyz.size(0), channels, 3}, xyz.options()) : at::empty_like(xyz);
   const int threads = 128;
-  const int blocks = (xyz.size(0) + threads - 1) / threads;
+  const int64_t work = Mode == 3 ? output.numel() : xyz.size(0);
+  const int64_t blocks = (work + threads - 1) / threads;
   if (blocks) {
     AT_DISPATCH_FLOATING_TYPES(xyz.scalar_type(), "c516_harmonics", [&] {
       harmonics_kernel<scalar_t, Mode><<<blocks, threads, 0, at::cuda::getCurrentCUDAStream()>>>(

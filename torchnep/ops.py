@@ -1171,7 +1171,7 @@ def compute_analytical_forces(
     compute_virial: bool = True,
     backend: str = "loop",
     has_q_123: int = 0, has_q_233: int = 0, has_q_134: int = 0,
-    g_extra_ang=None, dblm_dhat=None,
+    g_extra_ang=None, dblm_dhat=None, g_extra_rad=None,
 ):
     """Compute forces analytically — no create_graph needed, fully differentiable
     through c2, c3 and NN weights (via Fp).
@@ -1202,6 +1202,9 @@ def compute_analytical_forces(
     dtype, device : torch dtype / device for outputs.
     compute_virial : bool  if False, ``virial`` output is ``None``.
     backend : "loop" | "bmm" | "mulsum" — see ``compute_descriptors_cached``.
+    g_extra_rad : (P_rad, 3) float or None
+        Additional energy gradient on the identical directed radial edge list.
+        The radial force and nine-component virial scatter include this gradient.
     g_extra_ang : (P_ang, 3) float or None
         Extra per-pair dE/drij on the angular pair list (the compiled ZBL
         term) — folded into the angular scatter so it costs no additional
@@ -1241,6 +1244,8 @@ def compute_analytical_forces(
     gnp_rad = _type_fn(fkp_rad, pi_rad, pj_rad, atom_types, c2)
     tmp_rad = (Fp_rad[pi_rad] * gnp_rad).sum(-1, keepdim=True) * d12inv_rad.unsqueeze(-1)
     f12_rad = tmp_rad * rij_rad
+    if g_extra_rad is not None:
+        f12_rad = f12_rad + g_extra_rad
 
     forces.scatter_add_(0, _exp(pi_rad, f12_rad), f12_rad)
     forces.scatter_add_(0, _exp(pj_rad, f12_rad), -f12_rad)

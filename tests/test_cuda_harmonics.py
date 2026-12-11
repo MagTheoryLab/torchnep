@@ -74,3 +74,19 @@ def test_structural_monomial_tables_against_tensor_reference(lmax):
     actual = torch.stack([terms[:,a:b].sum(-1) for a,b in zip(offsets[:-1],offsets[1:])],-1)
     expected = ops.angular_basis(*xyz.unbind(-1),lmax)
     torch.testing.assert_close(actual,expected,rtol=2e-12,atol=2e-11)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+@pytest.mark.parametrize("rows,lmax,structural", [(0, 0, False), (513, 2, False), (513, 4, True)])
+def test_cached_cartesian_jacobian_covers_each_row_and_channel(dtype, rows, lmax, structural):
+    from torchnep.cuda_harmonics import harmonic_basis_and_derivatives
+
+    xyz = torch.randn(rows, 3, dtype=dtype, generator=torch.Generator().manual_seed(17))
+    if rows:
+        xyz[0].zero_()
+    expected = harmonic_basis_and_derivatives(xyz, lmax, structural)
+    actual = harmonic_basis_and_derivatives(xyz.cuda(), lmax, structural)
+    tolerance = 2e-5 if dtype == torch.float32 else 2e-11
+    for got, ref in zip(actual, expected):
+        torch.testing.assert_close(got.cpu(), ref, atol=tolerance, rtol=tolerance)

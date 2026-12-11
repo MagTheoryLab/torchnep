@@ -42,6 +42,7 @@ the branch-free table variant with analytic pair gradients
 (``ops.compute_zbl_pair``), exactly like the cached analytical path.
 """
 
+from functools import partial
 import os
 import torch
 from torch.fx.experimental.proxy_tensor import make_fx
@@ -75,6 +76,21 @@ def apply_compile_patches():
         pass
     _patch_cantsplit()
     _PATCHED = True
+
+
+def compile_cached_properties(model, *, fullgraph=False):
+    """Compile the analytical core and the fixed-input spin basis separately."""
+    options = {}
+    if model.spin_mode:
+        from .cuda_harmonics import harmonic_basis_and_derivatives
+        apply_compile_patches()
+        # The native Jacobian is already fused. Keep its extension loading
+        # and tables outside Dynamo while fusing the surrounding tensor math.
+        prepare = partial(model.spin_descriptor.prepare_basis,
+                          harmonics_fn=torch._dynamo.disable(harmonic_basis_and_derivatives))
+        options["basis_fn"] = torch.compile(prepare, dynamic=True)
+    core = torch.compile(model._cached_core, dynamic=True, fullgraph=fullgraph)
+    return partial(model.compute_properties_cached, core_fn=core, **options)
 
 
 def _patch_cantsplit():

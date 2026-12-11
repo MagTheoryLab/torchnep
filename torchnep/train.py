@@ -367,6 +367,12 @@ class StreamDataStore:
             self._rij_s_all = torch.from_numpy(
                 np.concatenate([s["rij_spin"] for s in structures])).to(dtype)
 
+        # Cached and externally preprocessed structures can have independent edge orders.
+        self._same_spin_edges = self.has_spin and np.array_equal(self._nrad, self._nspin) and all(
+            torch.equal(radial, spin) for radial, spin in (
+                (self._pi_r_all, self._pi_s_all), (self._pj_r_all, self._pj_s_all),
+                (self._rij_r_all, self._rij_s_all)))
+
         self.energy = [float(s["energy"]) if "energy" in s else 0.0
                        for s in structures]
         self.has_energy_flag = ["energy" in s for s in structures]
@@ -498,7 +504,7 @@ class StreamDataStore:
             return t.pin_memory().to(self.device, non_blocking=True)
         return t.to(self.device)
 
-    def _assemble_cpu(self, indices: List[int]) -> Dict:
+    def _assemble_cpu(self, indices: List[int], layout=None) -> Dict:
         """CPU half of collate: gather the frames' arrays into contiguous
         (pinned) host tensors. Runs entirely on the CPU, so a background
         thread can execute it while the device chews the previous batch
@@ -519,12 +525,13 @@ class StreamDataStore:
         # by its atom offset within the batch.
         off_rep_r = torch.repeat_interleave(off_t, nr_t)
         off_rep_a = torch.repeat_interleave(off_t, na_t)
-        if self.has_spin:
+        shared_edges = layout is not None and layout.shared_edges
+        if self.has_spin and not shared_edges:
             ns = self._nspin[idx]
             ns_t = torch.from_numpy(ns)
             off_rep_s = torch.repeat_interleave(off_t, ns_t)
 
-        pin = self._pin
+        pin = self._pin and layout is None
         def _stage(t):
             return t.pin_memory() if pin else t
 
@@ -564,15 +571,18 @@ class StreamDataStore:
             "has_v": bool(self._v_flag_t[idx_t].any()),
         }
         if self.has_spin:
+            if not shared_edges:
+                out.update({
+                    "pair_i_spin": _stage(
+                        self._cat(self._pi_s_all, idx, self._nspin_cum)
+                        + off_rep_s),
+                    "pair_j_spin": _stage(
+                        self._cat(self._pj_s_all, idx, self._nspin_cum)
+                        + off_rep_s),
+                    "rij_spin": _stage(
+                        self._cat(self._rij_s_all, idx, self._nspin_cum)),
+                })
             out.update({
-                "pair_i_spin": _stage(
-                    self._cat(self._pi_s_all, idx, self._nspin_cum)
-                    + off_rep_s),
-                "pair_j_spin": _stage(
-                    self._cat(self._pj_s_all, idx, self._nspin_cum)
-                    + off_rep_s),
-                "rij_spin": _stage(
-                    self._cat(self._rij_s_all, idx, self._nspin_cum)),
                 "spins": _stage(self._cat(
                     self._spins_all, idx, self._nat_cum)),
                 "spin_tangent": _stage(self._cat(
@@ -594,6 +604,8 @@ class StreamDataStore:
             out["energy_residual"] = _stage(self._energy_residual_t[idx_t])
         if self.contrast_specs is not None:
             out["contrasts"] = [(self.contrast_specs[i], self.natoms[i]) for i in indices]
+        if layout is not None:
+            return layout.stage(out)
         return out
 
     _DEVICE_KEYS = ("atom_types", "struct_idx", "pair_i_rad", "pair_j_rad",
@@ -622,6 +634,7 @@ class StreamDataStore:
                     for energy, counts, has_energy in zip(
                         self.energy, self.type_counts, self.has_energy_flag)]
         self._energy_residual_t = torch.as_tensor(residual, dtype=self.dtype)
+        self._frozen_inputs = None
 
     def compile_basis(self):
         """torch.compile the per-batch basis compute (~4x fewer kernel
@@ -632,6 +645,8 @@ class StreamDataStore:
         eager runs, which keeps eager training exactly chunking-invariant.
         """
         self._basis_fn = torch.compile(self._basis_impl, dynamic=True)
+        if self.has_spin:
+            self.eval_sums = torch.compile(_batch_evaluation_sums, dynamic=True)
 
     def _finalize(self, staged: Dict) -> Dict:
         """Device half of collate: ship the staged host tensors to the
@@ -694,7 +709,7 @@ def _timed_iter(gen, sink, sync_cuda):
         sink[1] += time.perf_counter() - t0
 
 
-def iter_collated(data_store, index_lists):
+def iter_collated(data_store, index_lists, *, layout=None):
     """Yield collated device batches for ``index_lists``, in order.
 
     For a ``StreamDataStore`` the CPU half of each collate (gather + pinning)
@@ -722,7 +737,9 @@ def iter_collated(data_store, index_lists):
             for idx in index_lists:
                 if stop.is_set():
                     return
-                q.put(("ok", data_store._assemble_cpu(idx)))
+                payload = (data_store._assemble_cpu(idx) if layout is None
+                           else data_store._assemble_cpu(idx, layout))
+                q.put(("ok", payload))
         except BaseException as e:          # surface in the consumer
             q.put(("err", e))
             return
@@ -738,7 +755,7 @@ def iter_collated(data_store, index_lists):
                 break
             if tag == "err":
                 raise payload
-            yield data_store._finalize(payload)
+            yield data_store._finalize(payload) if layout is None else payload
     finally:
         stop.set()
         # Unblock the worker if it is waiting on a full queue.
@@ -1638,6 +1655,156 @@ def _trim_loss_log(path, last_epoch):
             f.writelines(kept)
 
 
+def _batch_objective(batch, result, spin_mode, active_types, weights,
+                     has_forces, has_virial, has_mforces, has_tau,
+                     global_counts=None, world_size=1):
+    """Training loss and detached statistics needed after the optimizer step."""
+    cur_pref_e, cur_pref_f, cur_pref_v, cur_pref_m, cur_pref_tau = weights
+    dtype = result["Etot"].dtype
+    e_pa_pred = result["Etot"] / batch["natoms"]
+    e_pa_ref = batch["energy_residual"] / batch["natoms"]
+    # Padding-only ranks must still backpropagate through the DDP forward.
+    loss = (e_pa_pred.new_zeros(()) if global_counts is None
+            else result["Etot"].sum() * 0.0)
+    m_le = m_resid = m_lf = m_lv = m_ls = None
+    if batch["has_e"]:
+        emf = batch["energy_mask"].to(dtype)
+        ne_b = emf.sum() if global_counts is None else global_counts[0]
+        de = (e_pa_pred - e_pa_ref) * emf
+        de_squared = de.square()
+        energy_sse = (de_squared * batch["energy_loss_weight"]).sum()
+        loss = loss + cur_pref_e * energy_sse / ne_b
+        if not spin_mode:
+            m_le = (de_squared * batch["energy_weight"]).sum()
+        m_resid = (de * batch["energy_weight"]).sum()
+
+    if has_forces and batch["has_f"]:
+        fmf = batch["force_mask"].to(dtype).unsqueeze(-1)
+        nf_b = fmf.sum() if global_counts is None else global_counts[1]
+        df = (result["forces"] - batch["forces"]) * fmf
+        loss = loss + cur_pref_f * ((df ** 2).sum() / (3.0 * nf_b))
+        if not spin_mode:
+            m_lf = (df ** 2).sum() / 3.0
+
+    if (has_virial and "virial" in result and batch["has_v"]
+            and batch["virial"].shape[1] == 9):
+        vmf = batch["virial_mask"].to(dtype).unsqueeze(-1)
+        nv_b = vmf.sum() if global_counts is None else global_counts[2]
+        na = batch["natoms"].unsqueeze(-1)
+
+        v_sys = torch.zeros_like(batch["virial"]).index_add(
+            0, batch["struct_idx"], result["virial"])
+        v_pred_pa = virial_for_loss(v_sys, spin_mode) / na
+        v_ref_pa = virial_for_loss(batch["virial"], spin_mode) / na
+        dv = (v_pred_pa - v_ref_pa) * vmf
+        v_sse = dv.square().sum()
+        n_vcomp = dv.shape[1]
+        loss = loss + cur_pref_v * (v_sse / (n_vcomp * nv_b))
+        if not spin_mode:
+            m_lv = v_sse / n_vcomp
+            # Stress RMSE (eV/A**3): convert the same diff using
+            # per-frame (natoms/volume). Sign cancels under MSE.
+            # clamp: masked-out frames may carry volume 0 — their
+            # contribution is already zeroed by the mask factor.
+            scale = (batch["natoms"]
+                     / batch["volumes"].clamp(min=1e-9)).unsqueeze(-1)
+            s_diff = virial_for_stress(dv, spin_mode)
+            m_ls = (s_diff * scale).square().sum() / s_diff.shape[1]
+
+    if has_mforces and batch["has_m"]:
+        dm = result["mforces"] - batch["mforces"]
+        m_mask = batch["mforce_mask"] & active_types[batch["atom_types"]]
+        mmf = m_mask.to(dtype).unsqueeze(-1)
+        nm_b = mmf.sum() if global_counts is None else global_counts[3]
+        dm = dm * mmf
+        loss = loss + cur_pref_m * (
+            dm.square().sum()
+            / (3 * nm_b.clamp_min(1.0)))
+
+    if has_tau and batch["has_tau"]:
+        t_mask = batch["tau_mask"] & active_types[batch["atom_types"]]
+        tmf = t_mask.to(dtype).unsqueeze(-1)
+        nt_b = tmf.sum() if global_counts is None else global_counts[4]
+        dtau = (result["tau"] - batch["tau"]) * tmf
+        tau_dof = 2 if spin_mode == 1 else 3
+        loss = loss + cur_pref_tau * (
+            dtau.square().sum()
+            / (tau_dof * nt_b.clamp_min(1.0)))
+
+    if global_counts is not None:
+        loss = loss * world_size
+
+    # Spin reports frozen-weight errors at epoch end. Only the residual and
+    # its weight are needed from moving minibatches to fit the energy offset.
+    zero = loss.new_zeros(())
+    resid = m_resid if m_resid is not None else zero
+    weight = (batch["energy_weight"] * batch["energy_mask"]).sum()
+    if spin_mode:
+        stats = (resid, weight)
+    else:
+        ec = batch["energy_mask"].sum() if m_le is not None else zero
+        fc = batch["force_mask"].sum() if m_lf is not None else zero
+        vc = batch["virial_mask"].sum() if m_lv is not None else zero
+        stats = (m_le, m_lf, m_lv, m_ls, ec, fc, vc, resid, weight)
+    return loss, torch.stack([(v if v is not None else zero).detach().double()
+                              for v in stats])
+
+
+@torch.no_grad()
+def _batch_evaluation_sums(batch, result, spin_mode, active_types,
+                           has_forces, has_virial, has_mforce, has_tau):
+    """Fixed-size masked reductions; unlabelled rows never enter a sum."""
+    mask = batch["energy_mask"]
+    natoms = batch["natoms"]
+    ref = batch.get("energy_residual", batch["energy"])
+    diff = result["Etot"] / natoms - ref / natoms
+    weight = batch["energy_weight"]
+    energy = torch.where(mask, diff.square() * weight, 0).sum()
+    residual = torch.where(mask, diff * weight, 0).sum()
+    total_weight = torch.where(mask, weight, 0).sum()
+    zero = diff.new_zeros(())
+    force = virial = stress = magnetic = torque = zero
+    nf = nv = nm = nt = zero
+
+    if has_forces:
+        fmask = batch["force_mask"]
+        df = result["forces"] - batch["forces"]
+        force = torch.where(fmask, df.square().mean(-1), 0).sum()
+        nf = fmask.sum()
+
+    if has_virial and "virial" in result and batch["virial"].shape[1] == 9:
+        vmask = batch["virial_mask"]
+        v_sys = torch.zeros_like(batch["virial"]).index_add(
+            0, batch["struct_idx"], result["virial"])
+        dv = (virial_for_loss(v_sys, spin_mode)
+              - virial_for_loss(batch["virial"], spin_mode)) / natoms[:, None]
+        ds = virial_for_stress(dv, spin_mode) * (natoms / batch["volumes"])[:, None]
+        virial = torch.where(vmask, dv.square().mean(-1), 0).sum()
+        stress = torch.where(vmask, ds.square().mean(-1), 0).sum()
+        nv = vmask.sum()
+
+    if has_mforce or has_tau:
+        active = active_types[batch["atom_types"]]
+        if has_mforce and "mforces" in result:
+            mmask = batch["mforce_mask"] & active
+            dm = result["mforces"] - batch["mforces"]
+            magnetic = torch.where(mmask, dm.square().sum(-1) / 3, 0).sum()
+            nm = mmask.sum()
+        if has_tau and "tau" in result:
+            tmask = batch["tau_mask"] & active
+            dt = result["tau"] - batch["tau"]
+            dof = 2 if spin_mode == 1 else 3
+            torque = torch.where(tmask, dt.square().sum(-1) / dof, 0).sum()
+            nt = tmask.sum()
+
+    values = (energy, force, virial, stress, magnetic, torque, mask.sum(),
+              nf, nv, nm, nt, residual, total_weight)
+    # Match Python's double-precision cross-batch accumulation.
+    if diff.device.type == "mps":
+        return torch.stack([x.cpu().double() for x in values])
+    return torch.stack([x.double() for x in values])
+
+
 def _accumulate_true_loss_sums(data_store, batch_size, raw_model,
                                compute_props, compute_props_cached,
                                use_autograd_forces, backend,
@@ -1659,25 +1826,17 @@ def _accumulate_true_loss_sums(data_store, batch_size, raw_model,
     pass: δ = sum_e_resid / n_e, and the offset-corrected energy MSE is
     sum_le/n_e − δ².
     """
-    sum_le = sum_lf = sum_lv = sum_ls = 0.0
-    sum_lm = sum_lt = 0.0
-    sum_e_resid = sum_e_weight = 0.0
-    n_e = n_f = n_v = n_m = n_t = 0
-
+    sum_device = "cpu" if torch.device(dev).type == "mps" else dev
+    totals = torch.zeros(13, dtype=torch.float64, device=sum_device)
+    reduce_batch = getattr(data_store, "eval_sums", _batch_evaluation_sums)
     was_training = raw_model.training
-    raw_model.eval()  # autograd path: .training drives create_graph
-    # The analytical path needs no graph at all; the autograd path still
-    # needs grad-enabled rij for the force evaluation, so no_grad only
-    # wraps the cached (analytical) compute.
-    spin_grad = (raw_model.spin_descriptor is not None
-                 and (has_forces or has_virial or has_mforce or has_tau))
-    ctx = (contextlib.nullcontext()
-           if (use_autograd_forces or spin_grad) else torch.no_grad())
+    raw_model.eval()
+    ctx = contextlib.nullcontext() if use_autograd_forces else torch.no_grad()
     try:
         with ctx:
             eval_indices = [list(range(s, min(s + batch_size, data_store.n)))
                             for s in range(0, data_store.n, batch_size)]
-            for batch in iter_collated(data_store, eval_indices):
+            def evaluate(batch):
                 if use_autograd_forces:
                     result = compute_props(
                         batch["rij_rad"], batch["rij_ang"],
@@ -1700,78 +1859,29 @@ def _accumulate_true_loss_sums(data_store, batch_size, raw_model,
                         need_virial=has_virial, backend=backend,
                         include_baseline="energy_residual" not in batch)
 
-                e_mask = batch["energy_mask"]
-                if e_mask.any():
-                    e_pa_pred = result["Etot"] / batch["natoms"]
-                    e_pa_ref = batch.get("energy_residual", batch["energy"]) / batch["natoms"]
-                    diff_e = e_pa_pred[e_mask] - e_pa_ref[e_mask]
-                    weight = batch["energy_weight"][e_mask]
-                    sum_le += (diff_e.square() * weight).sum().item()
-                    sum_e_resid += (diff_e * weight).sum().item()
-                    sum_e_weight += weight.sum().item()
-                    n_e += int(e_mask.sum().item())
+                totals.add_(reduce_batch(
+                    batch, result, raw_model.spin_mode, raw_model.spin_dof_type_active,
+                    has_forces, has_virial, has_mforce, has_tau))
 
-                if has_forces:
-                    f_mask = batch["force_mask"]
-                    if f_mask.any():
-                        f_diff = result["forces"][f_mask] - batch["forces"][f_mask]
-                        sum_lf += (f_diff ** 2).mean(dim=1).sum().item()
-                        n_f += int(f_mask.sum().item())
-
-                if (has_virial and "virial" in result
-                        and batch["virial"].shape[1] == 9):
-                    v_mask = batch["virial_mask"]
-                    if v_mask.any():
-                        v_atom = result["virial"]
-                        v_sys = torch.zeros(batch["num_structures"], 9,
-                                            dtype=dtype, device=dev)
-                        si = batch["struct_idx"].unsqueeze(-1).expand_as(v_atom)
-                        v_sys.scatter_add_(0, si, v_atom)
-                        na = batch["natoms"][v_mask].unsqueeze(-1)
-                        v_pred = virial_for_loss(
-                            v_sys, raw_model.spin_mode
-                        )
-                        v_ref = virial_for_loss(
-                            batch["virial"], raw_model.spin_mode
-                        )
-                        v_diff = (v_pred[v_mask] - v_ref[v_mask]) / na
-                        sum_lv += (v_diff ** 2).mean(dim=1).sum().item()
-                        # Stress (eV/A**3) = virial_per_atom * natoms / V.
-                        s_scale = (batch["natoms"][v_mask]
-                                   / batch["volumes"][v_mask]).unsqueeze(-1)
-                        s_diff = virial_for_stress(v_diff, raw_model.spin_mode)
-                        sum_ls += ((s_diff * s_scale) ** 2) \
-                            .mean(dim=1).sum().item()
-                        n_v += int(v_mask.sum().item())
-
-                if has_mforce and "mforces" in result:
-                    active = raw_model.spin_dof_type_active[
-                        batch["atom_types"]]
-                    m_diff = result["mforces"] - batch["mforces"]
-                    m_mask = batch["mforce_mask"] & active
-                    if m_mask.any():
-                        sum_lm += (
-                            m_diff[m_mask].square().sum(dim=1) / 3
-                        ).sum().item()
-                        n_m += int(m_mask.sum().item())
-
-                if has_tau and "tau" in result:
-                    active = raw_model.spin_dof_type_active[
-                        batch["atom_types"]]
-                    t_mask = batch["tau_mask"] & active
-                    if t_mask.any():
-                        t_diff = result["tau"][t_mask] - batch["tau"][t_mask]
-                        tau_dof = 2 if raw_model.spin_mode == 1 else 3
-                        sum_lt += (
-                            t_diff.square().sum(dim=1) / tau_dof
-                        ).sum().item()
-                        n_t += int(t_mask.sum().item())
+            stream = getattr(data_store, "eval_graph_stream", None)
+            graph = None
+            if stream is not None:
+                from .cuda_step_graph import SpinStepGraph
+                graph = SpinStepGraph.for_epoch(data_store, eval_indices, raw_model.spin_cutoff[0])
+            if graph is None:
+                for batch in iter_collated(data_store, eval_indices):
+                    evaluate(batch)
+            else:
+                with graph.stream_scope(stream):
+                    batches = iter_collated(data_store, eval_indices, layout=graph)
+                    for staged in graph.frozen_batches(batches, len(eval_indices), batch_size,
+                                                       data_store._retain_frozen_inputs):
+                        graph.run(staged, evaluate)
     finally:
         if was_training:
             raw_model.train()
 
-    return (sum_le, sum_lf, sum_lv, sum_ls, sum_lm, sum_lt,
-            n_e, n_f, n_v, n_m, n_t, sum_e_resid, sum_e_weight)
+    return totals.tolist()
 
 
 def _evaluate_true_loss(data_store, batch_size, raw_model,
@@ -2510,14 +2620,8 @@ def train_nep(
             # stay eager in the wrapper. Compiling the whole method instead
             # leaves 3 graph breaks (per-type masks + ZBL autograd.grad) and
             # ~2.7x the kernel launches.
-            import functools
-            if raw_model.spin_mode:
-                from .compiled_autograd import apply_compile_patches
-                apply_compile_patches()
-            _compiled_core = torch.compile(raw_model._cached_core,
-                                           dynamic=True)
-            compute_props_cached = functools.partial(
-                raw_model.compute_properties_cached, core_fn=_compiled_core)
+            from .compiled_autograd import compile_cached_properties
+            compute_props_cached = compile_cached_properties(raw_model)
             # Fuse the per-batch basis kernels too — same numerical status
             # as the compiled compute (~1e-7 Inductor deviations).
             data_store.compile_basis()
@@ -2775,6 +2879,20 @@ def train_nep(
                    and getattr(optimizer, "_step_supports_amp_scaling",
                                False))
 
+    batch_objective = _batch_objective
+    if compile_on and raw_model.spin_mode:
+        batch_objective = torch.compile(_batch_objective, dynamic=True)
+
+    # The graph records one ordinary optimizer step. Stages with additional
+    # response/SWA updates and partially labelled batches use the general loop.
+    nframes = data_store.n
+    capture_updates = (
+        compile_on and raw_model.spin_mode and async_guard and not use_autograd_forces
+        and torch.version.hip is None and dtype == torch.float32
+        and raw_model.zbl is None and not raw_model.spin_has_typewise_cutoff
+        and nframes >= 32 * min(batch_size, eval_batch_size))
+    update_stream = torch.cuda.Stream(device=dev) if capture_updates else None
+
     try:
         for epoch in range(start_epoch, num_epochs + 1):
             t_epoch = time.time()
@@ -2792,8 +2910,8 @@ def train_nep(
             # per epoch — per-step .item() reads would stall the launch
             # pipeline (the CPU must run a full step ahead of the GPU for
             # the streamed collate + kernel launches to hide).
-            # Layout: E/F/V/stress/M/Tau sums, E/F/V/M/Tau counts, E residual.
-            acc = torch.zeros(13, dtype=torch.float64, device=dev)
+            # Spin metrics come from the frozen pass; keep only the offset fit.
+            acc = torch.zeros(2 if raw_model.spin_mode else 9, dtype=torch.float64, device=dev)
             max_gn_t = torch.zeros((), dtype=dtype, device=dev)
             n_bad_t = torch.zeros((), dtype=dtype, device=dev)
 
@@ -2894,9 +3012,18 @@ def train_nep(
             if _PROF and dev.type == "cuda":
                 torch.cuda.reset_peak_memory_stats()
             _t_loop0 = time.perf_counter()
-            for batch_index, batch in enumerate(_timed_iter(
-                    iter_collated(data_store, batch_indices),
-                    _tp, _PROF >= 2 and dev.type == "cuda")):
+            graph = None
+            if capture_updates and not in_stage2 and not response_batches:
+                from .cuda_step_graph import SpinStepGraph
+                graph = SpinStepGraph.for_epoch(data_store, batch_indices, raw_model.spin_cutoff[0])
+            for store in (data_store, valid_store):
+                if store is not None:
+                    store.eval_graph_stream = update_stream if not in_stage2 else None
+                    store._retain_frozen_inputs = epoch < num_epochs and update_stream is not None
+                    if in_stage2:
+                        store._frozen_inputs = None
+
+            def step(batch):
                 batch["need_mforce"] = has_mforces
                 batch["need_tau"] = has_tau
 
@@ -2920,95 +3047,10 @@ def train_nep(
                         batch, need_forces=has_forces, need_virial=has_virial,
                         backend=train_backend, include_baseline=False)
 
-                e_pa_pred = result["Etot"] / batch["natoms"]
-                e_pa_ref = batch["energy_residual"] / batch["natoms"]
-                loss = torch.tensor(0.0, dtype=dtype, device=dev)
-                # Loss + metrics are built BRANCHLESSLY (masked weighted
-                # sums, host-side has_* flags) and kept as device scalars:
-                # boolean-mask indexing or `.any()` here would drain the
-                # compute stream mid-step. The scalars are fetched together
-                # AFTER the one unavoidable sync (the grad-norm guard), where
-                # the reads are free. Same math as the old masked-select
-                # form: sum(d^2 * mask) / sum(mask) == mean over selected.
-                m_le = m_resid = m_lf = m_lv = m_ls = None
-                m_lm = m_lt = None
-                if batch["has_e"]:
-                    emf = batch["energy_mask"].to(dtype)
-                    ne_b = emf.sum()
-                    de = (e_pa_pred - e_pa_ref) * emf
-                    de_squared = de.square()
-                    energy_sse = (de_squared * batch["energy_loss_weight"]).sum()
-                    loss = loss + cur_pref_e * energy_sse / ne_b
-                    m_le = (de_squared * batch["energy_weight"]).sum()
-                    m_resid = (de * batch["energy_weight"]).sum()
-
-                if has_forces and batch["has_f"]:
-                    fmf = batch["force_mask"].to(dtype).unsqueeze(-1)
-                    nf_b = fmf.sum()
-                    df = (result["forces"] - batch["forces"]) * fmf
-                    loss = loss + cur_pref_f * ((df ** 2).sum() / (3.0 * nf_b))
-                    m_lf = (df ** 2).sum() / 3.0
-
-                if (has_virial and "virial" in result and batch["has_v"]
-                        and batch["virial"].shape[1] == 9):
-                    vmf = batch["virial_mask"].to(dtype).unsqueeze(-1)
-                    nv_b = vmf.sum()
-                    na = batch["natoms"].unsqueeze(-1)
-
-                    def _v_pred_pa(res):
-                        v_sys = torch.zeros(batch["num_structures"], 9,
-                                            dtype=dtype, device=dev)
-                        si = batch["struct_idx"].unsqueeze(-1).expand_as(
-                            res["virial"])
-                        v_sys.scatter_add_(0, si, res["virial"])
-                        return virial_for_loss(
-                            v_sys, raw_model.spin_mode
-                        ) / na
-                    v_ref_pa = virial_for_loss(
-                        batch["virial"], raw_model.spin_mode
-                    ) / na
-                    v_pred_pa = _v_pred_pa(result)
-                    dv = (v_pred_pa - v_ref_pa) * vmf
-                    v_sse = dv.square().sum()
-                    n_vcomp = dv.shape[1]
-                    m_lv = v_sse / n_vcomp
-                    loss = loss + cur_pref_v * (v_sse / (n_vcomp * nv_b))
-                    # Stress RMSE (eV/A**3): convert the same diff using
-                    # per-frame (natoms/volume). Sign cancels under MSE.
-                    # clamp: masked-out frames may carry volume 0 — their
-                    # contribution is already zeroed by the mask factor.
-                    scale = (batch["natoms"]
-                             / batch["volumes"].clamp(min=1e-9)).unsqueeze(-1)
-                    s_diff = virial_for_stress(dv, raw_model.spin_mode)
-                    m_ls = (s_diff * scale).square().sum() / s_diff.shape[1]
-
-                if has_mforces and batch["has_m"]:
-                    dm = result["mforces"] - batch["mforces"]
-                    m_mask = (
-                        batch["mforce_mask"]
-                        & raw_model.spin_dof_type_active[
-                            batch["atom_types"]])
-                    mmf = m_mask.to(dtype).unsqueeze(-1)
-                    nm_b = mmf.sum()
-                    dm = dm * mmf
-                    loss = loss + cur_pref_m * (
-                        dm.square().sum()
-                        / (3 * nm_b.clamp_min(1.0)))
-                    m_lm = dm.square().sum() / 3
-
-                if has_tau and batch["has_tau"]:
-                    t_mask = (
-                        batch["tau_mask"]
-                        & raw_model.spin_dof_type_active[
-                            batch["atom_types"]])
-                    tmf = t_mask.to(dtype).unsqueeze(-1)
-                    nt_b = tmf.sum()
-                    dtau = (result["tau"] - batch["tau"]) * tmf
-                    tau_dof = 2 if raw_model.spin_mode == 1 else 3
-                    loss = loss + cur_pref_tau * (
-                        dtau.square().sum()
-                        / (tau_dof * nt_b.clamp_min(1.0)))
-                    m_lt = dtau.square().sum() / tau_dof
+                loss, metrics = batch_objective(
+                    batch, result, raw_model.spin_mode, raw_model.spin_dof_type_active,
+                    (cur_pref_e, cur_pref_f, cur_pref_v, cur_pref_m, cur_pref_tau),
+                    has_forces, has_virial, has_mforces, has_tau)
 
                 joint_response = []
                 if response_batches:
@@ -3048,13 +3090,13 @@ def train_nep(
                     bad = (~torch.isfinite(gn_t)).to(dtype)
                     optimizer.found_inf = bad
                     optimizer.step()
-                    n_bad_t += bad
+                    n_bad_t.add_(bad)
                     ok_f = (1.0 - bad).to(torch.float64)
                 else:
                     gn = float(gn_t)
                     if not np.isfinite(gn):
                         optimizer.zero_grad(set_to_none=True)
-                        continue
+                        return
                     optimizer_step(
                         optimizer, raw_model, batch,
                         (cur_pref_e, cur_pref_f, cur_pref_v, cur_pref_m, cur_pref_tau),
@@ -3069,29 +3111,30 @@ def train_nep(
                 # Device-side metric accumulation — one fused add per step,
                 # fetched once per epoch. Bad steps contribute zero via ok_f
                 # (consistently for sums AND counts).
-                zero64 = acc.new_zeros(())
-                acc += ok_f * torch.stack([
-                    m_le.double() if m_le is not None else zero64,
-                    m_lf.double() if m_lf is not None else zero64,
-                    m_lv.double() if m_lv is not None else zero64,
-                    m_ls.double() if m_ls is not None else zero64,
-                    m_lm.double() if m_lm is not None else zero64,
-                    m_lt.double() if m_lt is not None else zero64,
-                    (batch["energy_mask"].sum().double()
-                     if m_le is not None else zero64),
-                    (batch["force_mask"].sum().double()
-                     if m_lf is not None else zero64),
-                    (batch["virial_mask"].sum().double()
-                     if m_lv is not None else zero64),
-                    (m_mask.sum().double()
-                     if m_lm is not None else zero64),
-                    (t_mask.sum().double()
-                     if m_lt is not None else zero64),
-                    m_resid.double() if m_resid is not None else zero64,
-                    (batch["energy_weight"] * batch["energy_mask"]).sum().double(),
-                ])
-                max_gn_t = torch.maximum(
-                    max_gn_t, torch.nan_to_num(gn_t, 0.0, 0.0, 0.0))
+                acc.add_(ok_f * metrics)
+                torch.maximum(max_gn_t, torch.nan_to_num(gn_t, 0.0, 0.0, 0.0), out=max_gn_t)
+
+            stream_scope = graph.stream_scope(update_stream) if graph else contextlib.nullcontext()
+            capture_flags = []
+            if graph is not None:
+                capture_flags = [group["capturable"] for group in optimizer.param_groups]
+                for group in optimizer.param_groups:
+                    group["capturable"] = True
+            try:
+                with stream_scope:
+                    batches = (iter_collated(data_store, batch_indices) if graph is None
+                               else iter_collated(data_store, batch_indices, layout=graph))
+                    for batch_index, batch in enumerate(_timed_iter(
+                            batches, _tp, _PROF >= 2 and dev.type == "cuda")):
+                        if graph is None:
+                            step(batch)
+                        else:
+                            graph.run(batch, step)
+            finally:
+                for group, flag in zip(optimizer.param_groups, capture_flags):
+                    group["capturable"] = flag
+            if graph is not None and _PROF:
+                _log(f"  [prof] replayed {graph.replayed}/{graph.steps} CUDA training steps")
 
             if _PROF:
                 if dev.type == "cuda":
@@ -3100,13 +3143,8 @@ def train_nep(
 
             # One epoch-level fetch of every device accumulator (the only
             # metric sync of the epoch).
-            (sum_le, sum_lf, sum_lv, sum_ls, sum_lm, sum_lt,
-             n_e_f, n_f_f, n_v_f, n_m_f, n_t_f, sum_e_resid, sum_e_weight) = acc.tolist()
-            sum_e_structs = int(round(n_e_f))
-            sum_f_atoms = int(round(n_f_f))
-            sum_v_structs = int(round(n_v_f))
-            sum_m_atoms = int(round(n_m_f))
-            sum_t_atoms = int(round(n_t_f))
+            stats = acc.tolist()
+            sum_e_resid, sum_e_weight = stats[-2:]
             max_gn = float(max_gn_t)
             n_bad = int(n_bad_t)
             if n_bad:
@@ -3127,23 +3165,6 @@ def train_nep(
             # consistent with rmse_{e,f,v}: avg_loss == \Sigma pref_X * MSE_X
             # where each MSE_X aggregates over all samples in the epoch.
             from .constants import EV_PER_A3_TO_GPa
-            mse_e = sum_le / max(sum_e_structs, 1)
-            mse_f = sum_lf / max(sum_f_atoms, 1) if sum_lf > 0 else 0.0
-            mse_v = sum_lv / max(sum_v_structs, 1) if sum_lv > 0 else 0.0
-            mse_s = sum_ls / max(sum_v_structs, 1) if sum_ls > 0 else 0.0
-            mse_m = sum_lm / max(sum_m_atoms, 1) if sum_lm > 0 else 0.0
-            mse_t = sum_lt / max(sum_t_atoms, 1) if sum_lt > 0 else 0.0
-            avg_loss = (cur_pref_e * mse_e + cur_pref_f * mse_f
-                        + cur_pref_v * mse_v + cur_pref_m * mse_m
-                        + cur_pref_tau * mse_t)
-            # Output units: eV/atom (E, V), eV/A (F), GPa (stress).
-            rmse_e = np.sqrt(mse_e)
-            rmse_f = np.sqrt(mse_f)
-            rmse_v = np.sqrt(mse_v)
-            rmse_s_gpa = np.sqrt(mse_s) * EV_PER_A3_TO_GPa
-            rmse_m = np.sqrt(mse_m)
-            rmse_t = np.sqrt(mse_t)
-
             # Spin losses contain derivatives with respect to the magnetic
             # coordinates. Evaluate the frozen end-of-epoch weights on the
             # complete training set so logging, scheduling and nep_best all
@@ -3157,6 +3178,21 @@ def train_nep(
                     cur_pref_e, cur_pref_f, cur_pref_v,
                     cur_pref_m, cur_pref_tau, dtype, dev)
                 rmse_s_gpa = rmse_s * EV_PER_A3_TO_GPa
+            else:
+                (sum_le, sum_lf, sum_lv, sum_ls, sum_e_structs,
+                 sum_f_atoms, sum_v_structs, _, _) = stats
+                mse_e = sum_le / max(sum_e_structs, 1)
+                mse_f = sum_lf / max(sum_f_atoms, 1) if sum_lf > 0 else 0.0
+                mse_v = sum_lv / max(sum_v_structs, 1) if sum_lv > 0 else 0.0
+                mse_s = sum_ls / max(sum_v_structs, 1) if sum_ls > 0 else 0.0
+                avg_loss = (cur_pref_e * mse_e + cur_pref_f * mse_f
+                            + cur_pref_v * mse_v)
+                # Output units: eV/atom (E, V), eV/A (F), GPa (stress).
+                rmse_e = np.sqrt(mse_e)
+                rmse_f = np.sqrt(mse_f)
+                rmse_v = np.sqrt(mse_v)
+                rmse_s_gpa = np.sqrt(mse_s) * EV_PER_A3_TO_GPa
+                rmse_m = rmse_t = 0.0
 
             response_metric = None
             if in_stage2 and response_store is not None:
@@ -3390,6 +3426,11 @@ def train_nep(
                      f"{num_epochs}).")
                 break
     finally:
+        # Final prediction can use the memory occupied by the epoch-only input cache.
+        for store in (data_store, valid_store):
+            if store is not None:
+                store._frozen_inputs = None
+                store.eval_graph_stream = None
         if loss_log is not None:
             loss_log.close()
 

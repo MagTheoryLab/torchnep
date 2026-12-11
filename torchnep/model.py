@@ -688,7 +688,7 @@ class NEPModel(nn.Module):
         return Ei, forces, virial
 
     @torch.no_grad()
-    def _prepare_spin_basis(self, batch):
+    def _prepare_spin_basis(self, batch, basis_fn=None):
         from .cuda_harmonics import harmonic_basis_and_derivatives
         tensors = tuple(batch[k] for k in ('rij_rad','rij_ang','rij_spin','spins','atom_types',
                                            'pair_i_spin','pair_j_spin'))
@@ -708,7 +708,8 @@ class NEPModel(nn.Module):
         if self.spin_has_typewise_cutoff:
             scale = self.spin_cutoff[0]/self.spin_cutoff_pair[types[pi],types[pj]]
         active = self.spin_dof_type_active[types].to(batch['spins'])
-        batch['spin_basis'] = self.spin_descriptor.prepare_basis(batch['rij_spin'],batch['spins'],scale,active)
+        prepare = self.spin_descriptor.prepare_basis if basis_fn is None else basis_fn
+        batch['spin_basis'] = prepare(batch['rij_spin'],batch['spins'],scale,active)
         hat = batch['rij_ang']*batch['d12inv_ang'][:,None]
         if 0 < self.l_max_3b <= 4:
             _, batch['dblm_ang'] = harmonic_basis_and_derivatives(hat,self.l_max_3b,True)
@@ -732,6 +733,14 @@ class NEPModel(nn.Module):
                 need_grad=derivative)
             ei = ei.index_add(0,batch['pair_i_ang'],ez)
         forces = virial = mforces = None
+        shared_edges = (pi is batch['pair_i_rad'] and pj is batch['pair_j_rad']
+                        and batch['rij_spin'] is batch['rij_rad'])
+        gr = None
+        if derivative or need_mforce:
+            gr, gs = self.spin_descriptor.pullback(fp[:, self.struct_dim:], basis, intermediates,
+                                                   pi, pj, types)
+            if need_mforce:
+                mforces = -gs
         if derivative:
             forces,virial = ops.compute_analytical_forces(fp[:,:self.struct_dim],types,n,
                 self.c_param_2,self.c_param_3,batch['fkp_rad'],batch['fkp_ang'],batch['blm'],
@@ -740,10 +749,9 @@ class NEPModel(nn.Module):
                 self.n_max_radial,self.n_max_angular,self.l_max_3b,self.has_q_222,self.has_q_1111,self.has_q_112,
                 self.num_lm,self._c3b,self._c4b,self._c5b,self._c4b2,ei.dtype,ei.device,
                 compute_virial=need_virial,backend=backend,has_q_123=self.has_q_123,
-                has_q_233=self.has_q_233,has_q_134=self.has_q_134,g_extra_ang=gz,dblm_dhat=batch['dblm_ang'])
-        if derivative or need_mforce:
-            gr,gs = self.spin_descriptor.pullback(fp[:,self.struct_dim:],basis,intermediates,pi,pj,types)
-            if derivative:
+                has_q_233=self.has_q_233,has_q_134=self.has_q_134,g_extra_ang=gz,dblm_dhat=batch['dblm_ang'],
+                g_extra_rad=gr if shared_edges else None)
+            if not shared_edges:
                 empty_i = pi[:0]
                 empty_r = batch['rij_spin'][:0]
                 f,v = ops.accumulate_forces_virial(n,pi,pj,batch['rij_spin'],gr,
@@ -751,8 +759,6 @@ class NEPModel(nn.Module):
                 forces = forces+f
                 if need_virial:
                     virial = virial+v
-            if need_mforce:
-                mforces = -gs
         if self.has_spin_wall:
             e_wall, mf_wall = compute_spin_wall(
                 batch['spins'], types,
@@ -767,7 +773,7 @@ class NEPModel(nn.Module):
     def compute_properties_cached(self, batch, need_forces=True, need_virial=False,
                                    backend: str = "loop", core_fn=None,
                                    create_graph: Optional[bool] = None,
-                                   include_baseline: bool = True):
+                                   include_baseline: bool = True, *, basis_fn=None):
         """Compute energy, forces, virial using precomputed basis.
 
         Uses fully analytical force computation — no create_graph=True needed.
@@ -782,7 +788,7 @@ class NEPModel(nn.Module):
         if self.spin_mode:
             if torch.is_inference_mode_enabled():
                 batch = dict(batch)
-            self._prepare_spin_basis(batch)
+            self._prepare_spin_basis(batch, basis_fn)
             core = core_fn if core_fn is not None else self._cached_core
             need_mforce, need_tau = batch.get('need_mforce',False), batch.get('need_tau',False)
             ei, forces, virial, mforces = core(batch,need_forces=need_forces,
