@@ -527,7 +527,7 @@ class NEPModel(nn.Module):
 
         return result
 
-    def _structural_cached(self, batch, derivatives, backend):
+    def _structural_cached(self, batch, derivatives, backend, gn_rad=None, gn_ang=None):
         dtype, device, N = self.q_scaler.dtype, self.q_scaler.device, batch['N']
         # Descriptors from cached basis.
         # When forces needed: return intermediates (s, gn_ang) for analytical force.
@@ -543,7 +543,7 @@ class NEPModel(nn.Module):
                 self.num_lm, self._c3b, self._c4b, self._c5b,
                 self._c4b2,
                 dtype, device,
-                return_intermediates=True,
+                return_intermediates=True, gn_rad=gn_rad, gn_ang=gn_ang,
                 backend=backend,
                 has_q_123=self.has_q_123, has_q_233=self.has_q_233,
                 has_q_134=self.has_q_134,
@@ -591,6 +591,11 @@ class NEPModel(nn.Module):
         w1s = torch.stack([n.w1 for n in self.fitting_nets])   # (T, H)
         T = self.num_types
         at = batch["atom_types"]
+        if batch.get("_fixed_spin_graph", False):
+            from . import element_fit
+            if element_fit.supported(q_scaled, at, w0s):
+                energy, derivative = element_fit.ElementFit.apply(q_scaled, at, w0s, b0s, w1s)
+                return energy - self.b1, derivative * self.q_scaler
         need_grad = torch.is_grad_enabled() and w0s.requires_grad
         if need_grad and (T <= 32 or torch.version.hip is not None):
             oh = torch.nn.functional.one_hot(at, T).to(dtype)  # (N, T)
@@ -689,7 +694,15 @@ class NEPModel(nn.Module):
 
     @torch.no_grad()
     def _prepare_spin_basis(self, batch, basis_fn=None):
-        from .cuda_harmonics import harmonic_basis_and_derivatives
+        from .cuda_harmonics import harmonic_basis_and_derivatives, _extension
+        if batch.get("_fused_spin_inputs", False):
+            inv, hat, y, dy, phi, dphi = _extension().spin_inputs_l2(
+                batch["rij_rad"], batch["spins"], batch["atom_types"], self.spin_dof_type_active)
+            batch.update(fk_rad=None, fkp_rad=None, d12inv_rad=inv, fk_ang=None, fkp_ang=None,
+                         d12inv_ang=None, blm=None, dblm_ang=None,
+                         spin_basis=dict(phi=phi, dphi=dphi, geometry=y, dgeometry=dy,
+                                         fk=None, fkp=None, hat=hat))
+            return
         tensors = tuple(batch[k] for k in ('rij_rad','rij_ang','rij_spin','spins','atom_types',
                                            'pair_i_spin','pair_j_spin'))
         tensors += (self.spin_dof_type_active,self.spin_cutoff_pair)
@@ -702,29 +715,71 @@ class NEPModel(nn.Module):
             (batch['fk_rad'],batch['fkp_rad'],batch['d12inv_rad'],
              batch['fk_ang'],batch['fkp_ang'],batch['d12inv_ang'],batch['blm']) = ops.structural_basis(
                  batch['rij_rad'],batch['rij_ang'],self.rc_radial,self.rc_angular,
-                 self.basis_size_radial,self.basis_size_angular,self.l_max_3b)
+                 self.basis_size_radial,self.basis_size_angular,self.l_max_3b,
+                 batch.get("_direct_radial", False), batch.get("_direct_angular", False))
         pi,pj,types = batch['pair_i_spin'],batch['pair_j_spin'],batch['atom_types']
         scale = batch['rij_spin'].new_ones(pi.shape)
         if self.spin_has_typewise_cutoff:
             scale = self.spin_cutoff[0]/self.spin_cutoff_pair[types[pi],types[pj]]
         active = self.spin_dof_type_active[types].to(batch['spins'])
         prepare = self.spin_descriptor.prepare_basis if basis_fn is None else basis_fn
-        batch['spin_basis'] = prepare(batch['rij_spin'],batch['spins'],scale,active)
-        hat = batch['rij_ang']*batch['d12inv_ang'][:,None]
-        if 0 < self.l_max_3b <= 4:
-            _, batch['dblm_ang'] = harmonic_basis_and_derivatives(hat,self.l_max_3b,True)
+        if (batch.get('_shared_radial_basis', False) and not self.spin_has_typewise_cutoff
+                and self.spin_descriptor.basis_size_radial == self.basis_size_radial
+                and self.spin_descriptor.cutoff_radial == self.rc_radial):
+            radial_basis = (batch['fk_rad'], batch['fkp_rad'], batch['d12inv_rad'])
+            batch['spin_basis'] = prepare(batch['rij_spin'], batch['spins'], scale, active,
+                                          radial_basis=radial_basis)
         else:
-            batch['dblm_ang'] = ops._compute_dblm_dhat(*hat.unbind(-1),self.l_max_3b)
+            batch['spin_basis'] = prepare(batch['rij_spin'],batch['spins'],scale,active)
+        from . import structural_angular
+        if structural_angular.supported(batch, self.l_max_3b, self.n_max_angular):
+            batch['dblm_ang'] = None
+        else:
+            hat = batch['rij_ang']*batch['d12inv_ang'][:,None]
+            if 0 < self.l_max_3b <= 4:
+                _, batch['dblm_ang'] = harmonic_basis_and_derivatives(hat,self.l_max_3b,True)
+            else:
+                batch['dblm_ang'] = ops._compute_dblm_dhat(*hat.unbind(-1),self.l_max_3b)
         batch['_spin_basis_inputs'] = None if inference else tuple((t,t._version) for t in tensors)
 
     def _cached_spin_core(self, batch, need_forces, need_virial, backend, need_mforce):
         n, types = batch['N'], batch['atom_types']
         derivative = need_forces or need_virial
-        q, s, gn = self._structural_cached(batch,derivative,backend)
+        from . import pair_contraction
+
         basis = batch['spin_basis']
-        pi,pj = batch['pair_i_spin'],batch['pair_j_spin']
+        pi, pj = batch['pair_i_spin'], batch['pair_j_spin']
+        gn_rad = gnp_rad = gn_ang = gnp_ang = gn_spin = gnp_spin = None
+        paired = (batch.get('_shared_radial_basis', False) and not batch.get('_direct_radial', False) and derivative and backend == "mulsum"
+                and self.l_max_3b > 0 and batch['rij_rad'].shape[0] <= (2**31 - 1) // 9
+                and batch['rij_ang'].shape[0] <= (2**31 - 1) // 9
+                and pair_contraction.supported(batch['fk_rad'], self.c_param_2, paired=True)
+                and pair_contraction.supported(batch['fk_ang'], self.c_param_3, paired=True)
+                and pair_contraction.supported(basis['fk'], self.spin_descriptor.c_spin, paired=True))
+        if paired or batch.get('_direct_radial', False):
+            types_count = self.c_param_2.shape[0]
+            radial_pair = types[pi] * types_count + types[pj]
+            angular_pair = types[batch['pair_i_ang']] * types_count + types[batch['pair_j_ang']]
+            if batch.get("_direct_angular", False):
+                from .direct_projection import project_angular
+                gn_ang, gnp_ang, inverse, harmonics, _ = project_angular(
+                    batch["rij_ang"], angular_pair, self.c_param_3, self.rc_angular)
+                batch = dict(batch, d12inv_ang=inverse, blm=harmonics)
+            else:
+                gn_ang, gnp_ang = pair_contraction.paired_filter(
+                    batch['fk_ang'], batch['fkp_ang'], angular_pair, self.c_param_3)
+            if paired:
+                gn_rad, gnp_rad = pair_contraction.paired_filter(
+                    batch['fk_rad'], batch['fkp_rad'], radial_pair, self.c_param_2)
+                gn_spin, gnp_spin = pair_contraction.paired_filter(
+                    basis['fk'], basis['fkp'], radial_pair, self.spin_descriptor.c_spin)
+            else:
+                from .direct_projection import project
+                gn_rad, gnp_rad, gn_spin, gnp_spin, _ = project(
+                    batch['rij_rad'], radial_pair, self.c_param_2, self.spin_descriptor.c_spin, self.rc_radial)
+        q, s, gn = self._structural_cached(batch, derivative, backend, gn_rad, gn_ang)
         qs, intermediates = self.spin_descriptor._contract(basis['fk'],basis['geometry'],basis['phi'],
-                                                          pi,pj,types)
+                                                          pi,pj,types, radial=gn_spin, ordered=batch.get("_ordered_centers", False))
         ei, fp = self._fit_cached(torch.cat((q,qs),-1),batch)
         gz = None
         if self.zbl is not None:
@@ -738,7 +793,7 @@ class NEPModel(nn.Module):
         gr = None
         if derivative or need_mforce:
             gr, gs = self.spin_descriptor.pullback(fp[:, self.struct_dim:], basis, intermediates,
-                                                   pi, pj, types)
+                                                   pi, pj, types, radial_prime=gnp_spin)
             if need_mforce:
                 mforces = -gs
         if derivative:
@@ -750,7 +805,8 @@ class NEPModel(nn.Module):
                 self.num_lm,self._c3b,self._c4b,self._c5b,self._c4b2,ei.dtype,ei.device,
                 compute_virial=need_virial,backend=backend,has_q_123=self.has_q_123,
                 has_q_233=self.has_q_233,has_q_134=self.has_q_134,g_extra_ang=gz,dblm_dhat=batch['dblm_ang'],
-                g_extra_rad=gr if shared_edges else None)
+                fused_angular=batch['dblm_ang'] is None, gnp_rad=gnp_rad, gnp_ang_v=gnp_ang,
+                g_extra_rad=gr if shared_edges else None, ordered_centers=batch.get("_ordered_centers", False))
             if not shared_edges:
                 empty_i = pi[:0]
                 empty_r = batch['rij_spin'][:0]

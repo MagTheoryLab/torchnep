@@ -325,6 +325,10 @@ class StreamDataStore:
         self.natoms = [int(s["natoms"]) for s in structures]
         self.contrast_specs = ([s.get("contrast_spec") for s in structures]
                                if any("contrast_spec" in s for s in structures) else None)
+        # Normal small-cell lists are center ordered; external or image-major lists may be unsorted.
+        self.ordered_centers = self.has_spin and device.type == "cuda" and all(
+            np.all(frame[key][1:] >= frame[key][:-1])
+            for frame in structures for key in ("pair_i_spin", "pair_i_ang", "pair_i_rad"))
         self._nat = np.asarray(self.natoms, dtype=np.int64)
         self._nrad = np.asarray([len(s["pair_i_rad"]) for s in structures],
                                 dtype=np.int64)
@@ -619,14 +623,14 @@ class StreamDataStore:
         "response_group_ids",
     )
 
-    def _basis_impl(self, rij_r, rij_a):
+    def _basis_impl(self, rij_r, rij_a, direct_radial=False, direct_angular=False):
         """Per-batch Chebyshev/angular basis.
 
         Per-pair elementwise math — chunking-invariant, so results do not
         depend on how the dataset is batched. ``compile_basis`` may swap in
         a torch.compile'd version of this same method.
         """
-        return ops.structural_basis(rij_r,rij_a,self._rc_r,self._rc_a,self._bs_r,self._bs_a,self._l3)
+        return ops.structural_basis(rij_r,rij_a,self._rc_r,self._rc_a,self._bs_r,self._bs_a,self._l3, direct_radial, direct_angular)
 
     def set_energy_reference(self, baseline):
         reference = baseline.detach().cpu().double().numpy()
@@ -1836,7 +1840,7 @@ def _accumulate_true_loss_sums(data_store, batch_size, raw_model,
         with ctx:
             eval_indices = [list(range(s, min(s + batch_size, data_store.n)))
                             for s in range(0, data_store.n, batch_size)]
-            def evaluate(batch):
+            def evaluate(batch, destination=totals):
                 if use_autograd_forces:
                     result = compute_props(
                         batch["rij_rad"], batch["rij_ang"],
@@ -1859,7 +1863,7 @@ def _accumulate_true_loss_sums(data_store, batch_size, raw_model,
                         need_virial=has_virial, backend=backend,
                         include_baseline="energy_residual" not in batch)
 
-                totals.add_(reduce_batch(
+                destination.add_(reduce_batch(
                     batch, result, raw_model.spin_mode, raw_model.spin_dof_type_active,
                     has_forces, has_virial, has_mforce, has_tau))
 
@@ -1868,15 +1872,18 @@ def _accumulate_true_loss_sums(data_store, batch_size, raw_model,
             if stream is not None:
                 from .cuda_step_graph import SpinStepGraph
                 graph = SpinStepGraph.for_epoch(data_store, eval_indices, raw_model.spin_cutoff[0])
+                if graph is not None:
+                    graph.configure_radial(raw_model, backend, has_forces or has_virial)
             if graph is None:
                 for batch in iter_collated(data_store, eval_indices):
                     evaluate(batch)
             else:
                 with graph.stream_scope(stream):
-                    batches = iter_collated(data_store, eval_indices, layout=graph)
-                    for staged in graph.frozen_batches(batches, len(eval_indices), batch_size,
-                                                       data_store._retain_frozen_inputs):
-                        graph.run(staged, evaluate)
+                    if not graph.evaluate_cached_pair(len(eval_indices), batch_size, evaluate, totals):
+                        batches = iter_collated(data_store, eval_indices, layout=graph)
+                        for staged in graph.frozen_batches(batches, len(eval_indices), batch_size,
+                                                           data_store._retain_frozen_inputs):
+                            graph.run(staged, evaluate)
     finally:
         if was_training:
             raw_model.train()
@@ -3016,6 +3023,8 @@ def train_nep(
             if capture_updates and not in_stage2 and not response_batches:
                 from .cuda_step_graph import SpinStepGraph
                 graph = SpinStepGraph.for_epoch(data_store, batch_indices, raw_model.spin_cutoff[0])
+                if graph is not None:
+                    graph.configure_radial(raw_model, train_backend, has_forces or has_virial)
             for store in (data_store, valid_store):
                 if store is not None:
                     store.eval_graph_stream = update_stream if not in_stage2 else None

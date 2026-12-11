@@ -90,3 +90,63 @@ def test_cached_cartesian_jacobian_covers_each_row_and_channel(dtype, rows, lmax
     tolerance = 2e-5 if dtype == torch.float32 else 2e-11
     for got, ref in zip(actual, expected):
         torch.testing.assert_close(got.cpu(), ref, atol=tolerance, rtol=tolerance)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("lmax", [0, 1, 2, 3, 4])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+def test_projected_jacobian_matches_coordinate_ad(lmax, dtype):
+    from torchnep.cuda_harmonics import harmonic_basis_and_derivatives
+
+    # Include zero, clamped, exactly at the clamp and ordinary type-scaled edges.
+    rows = torch.tensor([[0, 0, 0], [2e-13, 0, 0], [1e-12, 0, 0],
+                         [1, -2, 3], [-2, 1, 1]], device="cuda", dtype=dtype)
+    scale = rows.new_tensor([1., 2., 1., .75, 1.5])
+    scaled = rows * scale[:, None]
+    norm = scaled.norm(dim=-1)
+    distance = norm.clamp_min(1e-12)
+    values, jac = harmonic_basis_and_derivatives(
+        scaled / distance[:, None], lmax, projection=(scale/distance, (norm >= 1e-12).to(dtype)))
+
+    def reference(row, scale):
+        r = row * scale
+        return _reference(r / r.norm().clamp_min(1e-12), lmax)
+
+    ref = torch.vmap(reference)(rows, scale)
+    grad = torch.vmap(torch.func.jacrev(reference))(rows, scale)
+    tolerance = dict(atol=2e-5, rtol=3e-6) if dtype == torch.float32 else dict(atol=2e-12, rtol=2e-12)
+    torch.testing.assert_close(values, ref, **tolerance)
+    # Compare dimensionless angular derivatives, including at the clamp.
+    torch.testing.assert_close(jac * distance[:, None, None], grad * distance[:, None, None], **tolerance)
+    empty = rows[:0]
+    v, g = harmonic_basis_and_derivatives(empty, lmax, projection=(scale[:0], scale[:0]))
+    assert v.shape == (0, (lmax+1)**2) and g.shape == (*v.shape, 3)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_fused_l2_inputs_match_coordinate_and_site_jacobians():
+    from torch.func import jacfwd, vmap
+    from torchnep.cuda_harmonics import _extension
+
+    r = torch.tensor([[0., 0., 0.], [0.7, -1.1, 0.2], [0., 1., 0.]], device="cuda")
+    spins = torch.tensor([[0., 0., 0.], [0.2, 0.3, 1.4], [2., 0., 1.]], device="cuda")
+    types = torch.tensor([0, 0, 1], device="cuda")
+    active = torch.tensor([True, False], device="cuda")
+    values = _extension().spin_inputs_l2(r, spins, types, active)
+
+    def direction(v):
+        return _reference(v / v.norm().clamp_min(1e-12), 2)
+
+    def site(v, mask):
+        s = v * mask
+        h = _reference(s, 2)
+        return torch.cat((h[:4], s.square().sum().reshape(1), h[4:]))
+
+    rd, sd, masks = r.double(), spins.double(), active[types].double()
+    inv = rd.norm(dim=1).clamp_min(1e-12).reciprocal()
+    expected = (inv, rd * inv[:, None], vmap(direction)(rd), vmap(jacfwd(direction))(rd),
+                vmap(site)(sd, masks), vmap(jacfwd(site))(sd, masks))
+    for got, ref in zip(values, expected):
+        torch.testing.assert_close(got.double(), ref, rtol=2e-5, atol=3e-6)
+    empty = _extension().spin_inputs_l2(r[:0], spins[:0], types[:0], active)
+    assert all(t.numel() == 0 for t in empty)

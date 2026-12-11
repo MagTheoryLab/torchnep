@@ -21,6 +21,7 @@ from typing import List, Literal, Optional, Tuple
 from .constants import (PI, K_C_SP, ZBL_PARA, Z_COEFFICIENT, MAX_L3B,
                         Q123_TERMS, Q233_TERMS, Q134_TERMS)
 from .oc_cuda_struct_center import structural_center_sector
+from . import pair_contraction
 
 
 # ---------------------------------------------------------------------------
@@ -806,6 +807,8 @@ def _gather_c_onehot(basis, pair_i, pair_j, atom_types, c):
         return (c[atom_types[pair_i], atom_types[pair_j]]
                 * basis.unsqueeze(1)).sum(-1)                   # (P, N_out)
     pt = atom_types[pair_i] * T + atom_types[pair_j]            # (P,)
+    if pair_contraction.supported(basis, c):
+        return pair_contraction.PairContraction.apply(basis, pt, c)
     w = torch.nn.functional.one_hot(pt, T * T).to(basis.dtype)  # (P, T*T)
     c_p = (w @ c.reshape(T * T, -1)).view(-1, c.shape[2], c.shape[3])
     return (c_p * basis.unsqueeze(1)).sum(-1)                   # (P, N_out)
@@ -835,7 +838,7 @@ def compute_descriptors_cached(
     dtype, device,
     return_intermediates: bool = False,
     backend: str = "loop",
-    has_q_123: int = 0, has_q_233: int = 0, has_q_134: int = 0,
+    has_q_123: int = 0, has_q_233: int = 0, has_q_134: int = 0, gn_rad=None, gn_ang=None,
 ):
     r"""Compute descriptors using precomputed basis functions.
 
@@ -878,14 +881,18 @@ def compute_descriptors_cached(
     """
     _scatter_fn, _type_fn = _select_contraction_funcs(backend)
 
-    q_rad = _scatter_fn(fk_rad, pi_rad, pj_rad, atom_types, c2, N)
+    if gn_rad is None:
+        q_rad = _scatter_fn(fk_rad, pi_rad, pj_rad, atom_types, c2, N)
+    else:
+        q_rad = gn_rad.new_zeros((N, gn_rad.shape[1]))
+        q_rad.scatter_add_(0, pi_rad[:, None].expand_as(gn_rad), gn_rad)
 
     parts = [q_rad]
     s_out = None
     gn_ang_out = None
     n_ap1 = n_max_angular + 1
 
-    if l_max_3b > 0 and fk_ang.shape[0] == 0:
+    if l_max_3b > 0 and pi_ang.shape[0] == 0:
         # No angular neighbors anywhere in the batch (all-monomer bucket, or
         # very sparse structures). Emit zero-filled angular blocks so the
         # returned dim still matches q_scaler / the NN's input layer.
@@ -894,9 +901,10 @@ def compute_descriptors_cached(
                        + int(has_q_123) + int(has_q_233) + int(has_q_134)):
             parts.append(torch.zeros(N, n_ap1, dtype=dtype, device=device))
 
-    if l_max_3b > 0 and fk_ang.shape[0] > 0:
+    if l_max_3b > 0 and pi_ang.shape[0] > 0:
         # Angular: type contraction (no scatter yet — need gn for blm product)
-        gn_ang = _type_fn(fk_ang, pi_ang, pj_ang, atom_types, c3)
+        if gn_ang is None:
+            gn_ang = _type_fn(fk_ang, pi_ang, pj_ang, atom_types, c3)
 
         gn_blm = gn_ang.unsqueeze(-1) * blm.unsqueeze(1)
         s = torch.zeros(N, n_ap1, num_lm, dtype=dtype, device=device)
@@ -964,9 +972,9 @@ def compute_descriptors_cached(
     # out with "parameter did not receive grad". Add a zero-valued grad path
     # through c2/c3 so they stay synchronised across ranks. Guarded so the
     # (common) non-empty case pays nothing.
-    if fk_rad.shape[0] == 0:
+    if pi_rad.shape[0] == 0:
         q = q + c2.sum() * 0.0
-    if l_max_3b > 0 and fk_ang.shape[0] == 0:
+    if l_max_3b > 0 and pi_ang.shape[0] == 0:
         q = q + c3.sum() * 0.0
     if return_intermediates:
         return q, s_out, gn_ang_out
@@ -1171,7 +1179,8 @@ def compute_analytical_forces(
     compute_virial: bool = True,
     backend: str = "loop",
     has_q_123: int = 0, has_q_233: int = 0, has_q_134: int = 0,
-    g_extra_ang=None, dblm_dhat=None, g_extra_rad=None,
+    g_extra_ang=None, dblm_dhat=None, g_extra_rad=None, fused_angular=False,
+    gnp_rad=None, gnp_ang_v=None, ordered_centers=False,
 ):
     """Compute forces analytically — no create_graph needed, fully differentiable
     through c2, c3 and NN weights (via Fp).
@@ -1229,11 +1238,13 @@ def compute_analytical_forces(
     # Detach all geometry — these are precomputed from fixed atom positions
     rij_rad   = rij_rad.detach()
     d12inv_rad = d12inv_rad.detach()
-    fkp_rad   = fkp_rad.detach()
+    if fkp_rad is not None:
+        fkp_rad = fkp_rad.detach()
     if rij_ang is not None:
         rij_ang    = rij_ang.detach()
         d12inv_ang = d12inv_ang.detach()
-        fkp_ang    = fkp_ang.detach()
+        if fkp_ang is not None:
+            fkp_ang = fkp_ang.detach()
         blm        = blm.detach()
 
     def _exp(idx, t):
@@ -1241,7 +1252,8 @@ def compute_analytical_forces(
 
     # ---- Radial force ----
     Fp_rad = Fp[:, :dim_r]
-    gnp_rad = _type_fn(fkp_rad, pi_rad, pj_rad, atom_types, c2)
+    if gnp_rad is None:
+        gnp_rad = _type_fn(fkp_rad, pi_rad, pj_rad, atom_types, c2)
     tmp_rad = (Fp_rad[pi_rad] * gnp_rad).sum(-1, keepdim=True) * d12inv_rad.unsqueeze(-1)
     f12_rad = tmp_rad * rij_rad
     if g_extra_rad is not None:
@@ -1258,7 +1270,8 @@ def compute_analytical_forces(
         n_ap1 = n_max_angular + 1
 
         # gnp_ang: radial distance derivative term (differentiable via c3)
-        gnp_ang_v = _type_fn(fkp_ang, pi_ang, pj_ang, atom_types, c3)
+        if gnp_ang_v is None:
+            gnp_ang_v = _type_fn(fkp_ang, pi_ang, pj_ang, atom_types, c3)
 
         # weight = dEi/d(sum_fxyz): all body orders, differentiable via s->c3 and Fp->NN
         w_atom = _angular_weight(Fp, s, dim_r, n_ap1, l_max_3b,
@@ -1268,29 +1281,33 @@ def compute_analytical_forces(
                                  has_q_123=has_q_123,
                                  has_q_233=has_q_233,
                                  has_q_134=has_q_134)  # (N, n_ap1, num_lm)
-        w_i = w_atom[pi_ang]   # (P, n_ap1, num_lm) — atom_i's weight per pair
+        if fused_angular:
+            from .structural_angular import edge_force
+            f12_ang = edge_force(pi_ang, rij_ang, d12inv_ang, blm, w_atom, gn_ang, gnp_ang_v, ordered_centers)
+        else:
+            w_i = w_atom[pi_ang]   # (P, n_ap1, num_lm) — atom_i's weight per pair
 
-        # Term 1: distance derivative — f12 = (sum_n,lm w_i * gnp * blm) * rij/dij
-        gnp_blm = gnp_ang_v.unsqueeze(-1) * blm.unsqueeze(1)  # (P, n_ap1, num_lm)
-        scalar_gnp = (w_i * gnp_blm).sum(dim=(1, 2))           # (P,)
-        f12_gnp = (scalar_gnp * d12inv_ang).unsqueeze(-1) * rij_ang
+            # Term 1: distance derivative — f12 = (sum_n,lm w_i * gnp * blm) * rij/dij
+            gnp_blm = gnp_ang_v.unsqueeze(-1) * blm.unsqueeze(1)  # (P, n_ap1, num_lm)
+            scalar_gnp = (w_i * gnp_blm).sum(dim=(1, 2))           # (P,)
+            f12_gnp = (scalar_gnp * d12inv_ang).unsqueeze(-1) * rij_ang
 
-        # Term 2: direction derivative — f12 = sum_n,lm w_i * gn * dblm/drij
-        # dblm/drij = (dblm/dhat - hat*(hat*dblm/dhat)) / dij
-        x_hat = rij_ang[:, 0] * d12inv_ang
-        y_hat = rij_ang[:, 1] * d12inv_ang
-        z_hat = rij_ang[:, 2] * d12inv_ang
-        # dblm_dhat depends only on geometry -> no-grad context
-        if dblm_dhat is None:
-            with torch.no_grad():
-                dblm_dhat = _compute_dblm_dhat(x_hat, y_hat, z_hat, l_max_3b)  # (P, num_lm, 3)
-        hat = torch.stack([x_hat, y_hat, z_hat], dim=-1)
+            # Term 2: direction derivative — f12 = sum_n,lm w_i * gn * dblm/drij
+            # dblm/drij = (dblm/dhat - hat*(hat*dblm/dhat)) / dij
+            x_hat = rij_ang[:, 0] * d12inv_ang
+            y_hat = rij_ang[:, 1] * d12inv_ang
+            z_hat = rij_ang[:, 2] * d12inv_ang
+            # dblm_dhat depends only on geometry -> no-grad context
+            if dblm_dhat is None:
+                with torch.no_grad():
+                    dblm_dhat = _compute_dblm_dhat(x_hat, y_hat, z_hat, l_max_3b)  # (P, num_lm, 3)
+            hat = torch.stack([x_hat, y_hat, z_hat], dim=-1)
 
-        w_gn = (w_i * gn_ang.unsqueeze(-1)).sum(dim=1)  # (P, num_lm)
-        term1 = (w_gn.unsqueeze(-1) * dblm_dhat).sum(1) * d12inv_ang.unsqueeze(-1)
-        hat_dot_dblm = (hat.unsqueeze(1) * dblm_dhat).sum(-1)  # (P, num_lm)
-        t2_sc = (w_gn * hat_dot_dblm).sum(1) * d12inv_ang
-        f12_ang = f12_gnp + term1 - t2_sc.unsqueeze(-1) * hat
+            w_gn = (w_i * gn_ang.unsqueeze(-1)).sum(dim=1)  # (P, num_lm)
+            term1 = (w_gn.unsqueeze(-1) * dblm_dhat).sum(1) * d12inv_ang.unsqueeze(-1)
+            hat_dot_dblm = (hat.unsqueeze(1) * dblm_dhat).sum(-1)  # (P, num_lm)
+            t2_sc = (w_gn * hat_dot_dblm).sum(1) * d12inv_ang
+            f12_ang = f12_gnp + term1 - t2_sc.unsqueeze(-1) * hat
         if g_extra_ang is not None:
             f12_ang = f12_ang + g_extra_ang
 
@@ -1423,10 +1440,12 @@ def accumulate_forces_virial(
     return forces, virial
 
 
-def structural_basis(rij_r,rij_a,rc_r,rc_a,bs_r,bs_a,lmax):
+def structural_basis(rij_r,rij_a,rc_r,rc_a,bs_r,bs_a,lmax, direct_radial=False, direct_angular=False):
     """Input-only basis cache shared by ordinary and magnetic training batches."""
     dr = torch.norm(rij_r, dim=-1)
-    fk_r, fkp_r = chebyshev_basis_and_deriv(dr, rc_r, bs_r)
+    fk_r, fkp_r = (None, None) if direct_radial else chebyshev_basis_and_deriv(dr, rc_r, bs_r)
+    if direct_angular:
+        return fk_r, fkp_r, 1.0 / dr, None, None, None, None
     da = torch.norm(rij_a, dim=-1)
     fk_a, fkp_a = chebyshev_basis_and_deriv(da, rc_a, bs_a)
     dinv_a = 1.0 / da

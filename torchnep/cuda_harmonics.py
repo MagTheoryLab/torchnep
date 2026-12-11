@@ -24,9 +24,9 @@ def _extension():
         if _EXTENSION is None:
             from torch.utils.cpp_extension import load
             _EXTENSION = load(
-                name="torchnep_harmonics_v1",
+                name="torchnep_harmonics_v2",
                 sources=[str(Path(__file__).with_name("csrc") / name)
-                         for name in ("harmonics.cpp", "harmonics.cu")],
+                         for name in ("harmonics.cpp", "harmonics.cu", "spin_density_edge.cu")],
                 extra_cflags=["-O3"],
                 extra_cuda_cflags=["-O3", "-lineinfo", "--fmad=false"],
                 verbose=False,
@@ -101,11 +101,17 @@ def fused_harmonics(xyz, lmax, structural=False):
 
 
 @torch.no_grad()
-def harmonic_basis_and_derivatives(xyz, lmax, structural=False):
+def harmonic_basis_and_derivatives(xyz, lmax, structural=False, *, projection=None):
     """Fixed-input values and Cartesian Jacobian for the training batch cache."""
     flat = xyz.reshape(-1,3).contiguous()
     c, powers, offsets = _tables(flat,lmax,structural)
     if xyz.is_cuda and lmax <= 4 and os.environ.get('TORCHNEP_CUDA_HARMONICS','1') != '0':
+        if projection is not None:
+            scale, live = projection
+            if lmax == 2 and not structural and flat.dtype == torch.float32:
+                return _extension().projected_l2(flat, scale.contiguous(), live.contiguous())
+            return _extension().projected_jacobian(flat, c, powers, offsets,
+                                                   scale.contiguous(), live.contiguous())
         return _extension().jacobian(flat,c,powers,offsets)
     columns = torch.repeat_interleave(torch.arange(len(offsets)-1,device=xyz.device),
                                       offsets[1:]-offsets[:-1])
@@ -117,4 +123,10 @@ def harmonic_basis_and_derivatives(xyz, lmax, structural=False):
         exponents[:,axis] = (exponents[:,axis]-1).clamp_min(0)
         terms = flat[:,None,:].pow(exponents[None,:,:]).prod(-1) * (c*powers[:,axis])
         derivatives.append(torch.zeros_like(value).index_add(1,columns,terms))
-    return value, torch.stack(derivatives,-1)
+    jacobian = torch.stack(derivatives, -1)
+    if projection is not None:
+        scale, live = projection
+        hat = flat[:, None, :]
+        jacobian = (jacobian - (jacobian * hat).sum(-1, keepdim=True) * hat * live[:, None, None])
+        jacobian = jacobian * scale[:, None, None]
+    return value, jacobian

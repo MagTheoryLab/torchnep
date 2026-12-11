@@ -116,3 +116,36 @@ def test_graph_only_shares_identical_spin_edges(change):
         assert (spin not in packed) == graph.shared_edges
         actual = packed[prefix + "_rad"] if graph.shared_edges else packed[spin]
         torch.testing.assert_close(actual, ordinary[spin])
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA streams")
+@pytest.mark.parametrize("oom", [False, True])
+def test_parallel_frozen_sums_and_serial_retry(monkeypatch, oom):
+    graph = SpinStepGraph.__new__(SpinStepGraph)
+    slabs = {torch.float64: torch.arange(35, device="cuda", dtype=torch.float64)}
+    graph.store = SimpleNamespace(device=torch.device("cuda"), _frozen_inputs=(16, {}, {}, {}, slabs))
+    graph.direct_angular = True
+    main = torch.cuda.current_stream()
+    side_calls = []
+
+    def replay(self, batch, step):
+        if torch.cuda.current_stream() != main:
+            side_calls.append(1)
+            if oom and len(side_calls) == 3:
+                raise torch.cuda.OutOfMemoryError("second graph does not fit")
+        step(batch)
+
+    monkeypatch.setattr(SpinStepGraph, "run", replay)
+    total = torch.zeros(1, device="cuda", dtype=torch.float64)
+
+    def evaluate(batch, destination):
+        destination.add_(batch[torch.float64])
+
+    assert graph.evaluate_cached_pair(35, 16, evaluate, total) == (not oom)
+    if oom:
+        assert total.item() == 0
+        assert not graph.evaluate_cached_pair(35, 16, evaluate, total)
+        for batch in graph.frozen_batches((), 35, 16, False):
+            evaluate(batch, total)
+    assert total.item() == sum(range(35))
+    assert len(side_calls) == (3 if oom else 17)

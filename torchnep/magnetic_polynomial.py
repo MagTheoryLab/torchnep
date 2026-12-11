@@ -6,7 +6,7 @@ Geometry-only degree-zero paths are part of this descriptor, even at zero spin.
 
 import torch
 
-from . import ops
+from . import ops, spin_density
 from .spin_tables import COUPLINGS, HARMONICS
 from .cuda_harmonics import fused_harmonics, harmonic_basis_and_derivatives
 
@@ -151,14 +151,20 @@ class MagneticPolynomialDescriptor(torch.nn.Module):
         basis = ops.chebyshev_basis(distance, self.cutoff_radial, self.basis_size_radial)
         return self._contract(basis, geometry, phi, pair_i, pair_j, atom_types)[0]
 
-    def _contract(self, basis, geometry, phi, pair_i, pair_j, atom_types):
+    def _contract(self, basis, geometry, phi, pair_i, pair_j, atom_types, radial=None, ordered=False):
         n_atoms = phi.shape[0]
         channels = self.spin_n_max + 1
-        radial = ops._type_contraction_mulsum(
-            basis, pair_i, pair_j, atom_types, self.c_spin)
-        edge = torch.einsum('ec,eg,ep->ecgp', radial, geometry, phi[pair_j])
-        density = phi.new_zeros(n_atoms, channels,
-                                 geometry.shape[-1], self.spin_components).index_add(0, pair_i, edge)
+        if radial is None:
+            radial = ops._type_contraction_mulsum(
+                basis, pair_i, pair_j, atom_types, self.c_spin)
+        layout = None
+        if spin_density.supported(radial, geometry, phi, pair_i, pair_j):
+            layout = spin_density.center_map(pair_i, n_atoms, ordered)
+            density = spin_density.Density.apply(pair_i, pair_j, *layout, radial, geometry, phi)
+        else:
+            edge = torch.einsum('ec,eg,ep->ecgp', radial, geometry, phi[pair_j])
+            density = phi.new_zeros(n_atoms, channels,
+                                     geometry.shape[-1], self.spin_components).index_add(0, pair_i, edge)
         neighbor = density[:, :, self.geometry, self.spin]
         center = density[:, :, self.geometry, 0] * phi[:, self.spin].unsqueeze(1)
         values = torch.where(self.neighbor.bool()[None, None, :], neighbor, center)
@@ -172,11 +178,11 @@ class MagneticPolynomialDescriptor(torch.nn.Module):
             if scalar_column is not None:
                 columns.append(sector[:, :, 0])
             columns.append(sector.square().sum(-1) / width)
-        return torch.cat(columns, -1), (density, tensors, radial)
+        return torch.cat(columns, -1), (density, tensors, radial, layout)
 
     @torch.no_grad()
     def prepare_basis(self, rij, spins, scale, active, *,
-                      harmonics_fn=harmonic_basis_and_derivatives):
+                      harmonics_fn=harmonic_basis_and_derivatives, radial_basis=None):
         """Cache input-only primitives/Jacobians; learned projections stay live."""
         effective = spins * active[:,None]
         harmonics, dh = harmonics_fn(effective,self.spin_l_max)
@@ -192,22 +198,25 @@ class MagneticPolynomialDescriptor(torch.nn.Module):
             derivatives.append(derivative*active[:,None,None])
         phi = torch.cat(values,-1)
         dphi = torch.cat(derivatives,1)
-        scaled = rij*scale[:,None]
-        norm = scaled.norm(dim=-1)
-        distance = norm.clamp_min(1e-12)
-        hat = scaled/distance[:,None]
-        geometry, dy = harmonics_fn(hat,self.spin_l_max)
-        live_norm = (norm>=1e-12).to(rij.dtype)
-        dy = (dy - (dy*hat[:,None,:]).sum(-1,keepdim=True)*hat[:,None,:]*live_norm[:,None,None])
-        dy = dy*(scale/distance)[:,None,None]
-        fk, fkp = ops.chebyshev_basis_and_deriv(distance,self.cutoff_radial,self.basis_size_radial)
-        fkp = fkp*(scale*live_norm)[:,None]
+        if radial_basis is None:
+            scaled = rij*scale[:,None]
+            norm = scaled.norm(dim=-1)
+            distance = norm.clamp_min(1e-12)
+            hat = scaled/distance[:,None]
+            live_norm = (norm>=1e-12).to(rij.dtype)
+            geometry, dy = harmonics_fn(hat, self.spin_l_max, projection=(scale/distance, live_norm))
+            fk, fkp = ops.chebyshev_basis_and_deriv(distance,self.cutoff_radial,self.basis_size_radial)
+            fkp = fkp*(scale*live_norm)[:,None]
+        else:
+            fk, fkp, inv = radial_basis
+            hat = rij * inv[:, None]
+            geometry, dy = harmonics_fn(hat, self.spin_l_max, projection=(inv, scale))
         return dict(phi=phi,dphi=dphi,geometry=geometry,dgeometry=dy,
                     fk=fk,fkp=fkp,hat=hat)
 
-    def pullback(self, fp, basis, intermediates, pair_i, pair_j, atom_types):
+    def pullback(self, fp, basis, intermediates, pair_i, pair_j, atom_types, radial_prime=None):
         """Exact chain rule to pair coordinates and spins, differentiable in weights."""
-        density, tensors, radial = intermediates
+        density, tensors, radial, layout = intermediates
         phi, geometry = basis['phi'], basis['geometry']
         n, c = phi.shape[0], self.spin_n_max + 1
         gt = []
@@ -226,24 +235,30 @@ class MagneticPolynomialDescriptor(torch.nn.Module):
         gp = torch.zeros_like(phi).index_add(1,self.local_spin,fp[:,:len(self.local_primitives)])
         gp = gp.index_add(1,self.spin,(gv*(~neighbor)*density[:,:,self.geometry,0]).sum(1))
         gp = gp.index_add(1,self.center_spin,(gt[:,:,self.center_output]*self.center_mix[self.center_weight].T.unsqueeze(0)).sum(1))
-        edge_pull = gd.reshape(n,c,geometry.shape[-1],self.spin_components)[pair_i]
-        neighbor_phi = phi[pair_j]
-        if torch._dynamo.is_compiling():
-            # Both coordinate projections use the same contraction over the
-            # neighbor spin. Fuse the remaining small reductions with their
-            # producers instead of transposing one edge matrix per GEMV.
-            projected = (edge_pull * neighbor_phi[:, None, None, :]).sum(-1)
-            gr = (projected * geometry[:, None, :]).sum(-1)
-            gy = (projected * radial[:, :, None]).sum(1)
-            gp_edge = (edge_pull * radial[:, :, None, None]
-                       * geometry[:, None, :, None]).sum((1, 2))
+        if layout is not None:
+            gr, gy, neighbor_grad = spin_density.Pullback.apply(pair_i, pair_j, *layout, radial,
+                geometry, phi, gd.reshape(n, c, geometry.shape[-1], self.spin_components))
+            gp = gp + neighbor_grad
         else:
-            gr = torch.einsum('ecgp,eg,ep->ec', edge_pull, geometry, neighbor_phi)
-            gy = torch.einsum('ecgp,ec,ep->eg', edge_pull, radial, neighbor_phi)
-            gp_edge = torch.einsum('ecgp,ec,eg->ep', edge_pull, radial, geometry)
-        gp = gp.index_add(0, pair_j, gp_edge)
-        radial_prime = ops._type_contraction_mulsum(
-            basis['fkp'], pair_i, pair_j, atom_types, self.c_spin)
+            edge_pull = gd.reshape(n,c,geometry.shape[-1],self.spin_components)[pair_i]
+            neighbor_phi = phi[pair_j]
+            if torch._dynamo.is_compiling():
+                # Both coordinate projections use the same contraction over the
+                # neighbor spin. Fuse the remaining small reductions with their
+                # producers instead of transposing one edge matrix per GEMV.
+                projected = (edge_pull * neighbor_phi[:, None, None, :]).sum(-1)
+                gr = (projected * geometry[:, None, :]).sum(-1)
+                gy = (projected * radial[:, :, None]).sum(1)
+                gp_edge = (edge_pull * radial[:, :, None, None]
+                           * geometry[:, None, :, None]).sum((1, 2))
+            else:
+                gr = torch.einsum('ecgp,eg,ep->ec', edge_pull, geometry, neighbor_phi)
+                gy = torch.einsum('ecgp,ec,ep->eg', edge_pull, radial, neighbor_phi)
+                gp_edge = torch.einsum('ecgp,ec,eg->ep', edge_pull, radial, geometry)
+            gp = gp.index_add(0, pair_j, gp_edge)
+        if radial_prime is None:
+            radial_prime = ops._type_contraction_mulsum(
+                basis['fkp'], pair_i, pair_j, atom_types, self.c_spin)
         dr = (gr*radial_prime).sum(-1,keepdim=True)*basis['hat']
         dr = dr + (gy.unsqueeze(-1)*basis['dgeometry']).sum(1)
         ds = (gp.unsqueeze(-1)*basis['dphi']).sum(1)
