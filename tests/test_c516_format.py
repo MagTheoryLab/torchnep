@@ -73,6 +73,28 @@ def test_named_format_roundtrip_and_parameter_order(tmp_path,spin):
     np.testing.assert_array_equal(blocks['parameters'][start:start+expected.size],expected)
 
 
+@pytest.mark.parametrize('spin', [False, True])
+def test_export_only_zeroes_parameters_that_round_to_fp32_zero(tmp_path, spin):
+    source = DATA / ('spin_c516/c3l2s2.nep' if spin else 'nep_CrCoNi.txt')
+    config, _, _ = read_nep_model(source)
+    model = NEPModel(config).double()
+    param = model.spin_descriptor.c_spin if spin else model.c_param_2
+    half = 2.0 ** -150
+    values = torch.tensor([1.1e-194, -1e-76, half, -half, np.nextafter(half, 1.0),
+                           -2 * half, 1.2345678901234567], dtype=torch.float64)
+    with torch.no_grad():
+        param.view(-1)[:len(values)].copy_(values)
+    path = tmp_path / 'nep.txt'
+    model.save_nep_txt(path, 128, 128)
+    restored = NEPModel(config).double()
+    restored.load_weights_from_nep_txt(path)
+    actual = (restored.spin_descriptor.c_spin if spin else restored.c_param_2).view(-1)[:len(values)]
+    assert torch.equal(param.view(-1)[:len(values)], values)
+    assert torch.equal(actual[:4], torch.zeros_like(values[:4]))
+    assert torch.equal(actual[4:], values[4:])
+    assert torch.equal(actual.float().view(torch.int32), values.float().view(torch.int32))
+
+
 @pytest.mark.parametrize('lmax,order,soc,magnetic',[(2,2,1,100),(4,4,0,236),(4,4,1,173)])
 @torch.random.fork_rng(devices=[])
 def test_extended_spin_shape_roundtrip(tmp_path,lmax,order,soc,magnetic):

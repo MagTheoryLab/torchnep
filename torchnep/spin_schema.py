@@ -442,6 +442,14 @@ def load_nep_weights(model, path, *, allow_spin_wall_mismatch=False):
         model.energy_baseline.copy_(torch.as_tensor(baseline, dtype=model.energy_baseline.dtype, device=model.energy_baseline.device))
 
 
+def _parameter_text(value):
+    # NEPAdapters rejects nonzero decimals that round to zero in FP32.
+    # Half the smallest subnormal is a tie, rounded to signed zero.
+    if abs(value) <= 2.0 ** -150:
+        value = math.copysign(0.0, value)
+    return f'{value:.17g}'
+
+
 def save_nep_model(model, path, max_radial, max_angular):
     if max_radial <= 0 or max_angular <= 0:
         raise ValueError('save_nep_txt requires max_NN_radial > 0 and max_NN_angular > 0')
@@ -479,7 +487,7 @@ def save_nep_model(model, path, max_radial, max_angular):
         tensors.extend((desc.c_spin, desc.weights, desc.center_mix))
     lines.append('@ parameters ' + str(sum(t.numel() for t in tensors)))
     for tensor in tensors:
-        lines.extend(f'{value:.17g}' for value in tensor.detach().cpu().reshape(-1).tolist())
+        lines.extend(map(_parameter_text, tensor.detach().cpu().reshape(-1).tolist()))
     lines.append(f'@ q_scaler {model.dim}')
     lines.extend(f'{value:.17g}' for value in model.q_scaler.tolist())
     Path(path).write_text('\n'.join(lines) + '\n')
