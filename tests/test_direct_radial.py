@@ -5,8 +5,8 @@ from torchnep import ops, pair_contraction
 
 
 @pytest.mark.skipif(not torch.cuda.is_available() or torch.version.hip is not None
-                    or not pair_contraction._HAS_TRITON or not hasattr(torch.library, "custom_op"),
-                    reason="requires NVIDIA CUDA and Triton")
+                    or not pair_contraction._has_native() or not hasattr(torch.library, "custom_op"),
+                    reason="requires native NVIDIA CUDA ops")
 @pytest.mark.parametrize("edges", [0, 1, 31, 32, 257, 4097])
 def test_shared_projection_and_parameter_derivatives(edges):
     from torchnep.direct_projection import project
@@ -37,8 +37,8 @@ def test_shared_projection_and_parameter_derivatives(edges):
 
 
 @pytest.mark.skipif(not torch.cuda.is_available() or torch.version.hip is not None
-                    or not pair_contraction._HAS_TRITON or not hasattr(torch.library, "custom_op"),
-                    reason="requires NVIDIA CUDA and Triton")
+                    or not pair_contraction._has_native() or not hasattr(torch.library, "custom_op"),
+                    reason="requires native NVIDIA CUDA ops")
 @pytest.mark.parametrize("edges", [0, 1, 15, 16, 257, 1025])
 def test_angular_projection_geometry_and_parameter_derivatives(edges):
     from torchnep.direct_projection import project_angular

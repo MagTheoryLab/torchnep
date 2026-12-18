@@ -1,21 +1,12 @@
 import pytest
 import torch
 
-from torchnep import cuda_harmonics, spin_density
+from torchnep import spin_density
 
 
-@pytest.mark.skipif(not torch.cuda.is_available() or torch.version.hip is not None
-                    or not hasattr(torch.library, "custom_op"), reason="requires NVIDIA CUDA and custom ops")
+@pytest.mark.skipif(not spin_density.available(), reason="requires native NVIDIA CUDA custom ops")
 @pytest.mark.parametrize("edges,ordered", [(0, False), (1, False), (129, False), (1063, False), (0, True), (129, True)])
-@pytest.mark.parametrize("native", [False, True])
-def test_density_and_force_pullback_match_autograd(edges, ordered, native, monkeypatch):
-    if native:
-        from torch.utils.cpp_extension import CUDA_HOME
-        if CUDA_HOME is None:
-            pytest.skip("native density kernel requires a CUDA toolkit")
-        cuda_harmonics._extension()
-    else:
-        monkeypatch.setattr(cuda_harmonics, "_EXTENSION", None)
+def test_density_and_force_pullback_match_autograd(edges, ordered):
     gen = torch.Generator(device="cuda").manual_seed(17 + edges)
     atoms = 23
     i, j = torch.randint(atoms, (2, edges), device="cuda", generator=gen)

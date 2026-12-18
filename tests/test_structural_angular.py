@@ -16,8 +16,8 @@ def test_lower_harmonic_map_matches_cartesian_derivatives():
 
 
 @pytest.mark.skipif(
-    not torch.cuda.is_available() or torch.version.hip is not None or not structural_angular._HAS_TRITON,
-    reason="requires CUDA and Triton",
+    not structural_angular.available(),
+    reason="requires native CUDA custom ops",
 )
 @pytest.mark.parametrize("edges,ordered", [(0, False), (1, False), (7, False), (8, False), (259, False), (1025, False), (0, True), (259, True)])
 def test_angular_edge_force_and_parameter_gradients(edges, ordered):

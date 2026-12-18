@@ -4,9 +4,8 @@ import torch
 from torchnep import element_fit
 
 
-@pytest.mark.skipif(not torch.cuda.is_available() or torch.version.hip is not None
-                    or not element_fit._HAS_TRITON or not hasattr(torch.library, "custom_op"),
-                    reason="requires CUDA custom ops and Triton")
+@pytest.mark.skipif(not element_fit.available(),
+                    reason="requires native CUDA custom ops")
 @pytest.mark.parametrize("atoms", [1, 17, 592])
 def test_element_energy_descriptor_gradient_and_parameter_adjoint(atoms):
     rng = torch.Generator(device="cuda").manual_seed(11 + atoms)

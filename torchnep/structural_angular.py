@@ -1,23 +1,34 @@
-"""Structural L=4 angular edge forces for fixed FP32 CUDA training batches."""
+"""Structural angular moments and edge forces (L in 1..4, arbitrary n_max) for FP32/FP64 CUDA."""
 from functools import lru_cache
-from importlib.util import find_spec
 from typing import Tuple
 
 import torch
 
 from .constants import Z_COEFFICIENT
+from . import spin_ops
 
 
-_HAS_TRITON = find_spec("triton") is not None
+def available() -> bool:
+    return (torch.cuda.is_available() and torch.version.hip is None
+            and hasattr(torch.library, "custom_op")
+            and spin_ops._extension() is not None)
+
+
+def supports_config(device, dtype, l_max, n_max, *, fixed_graph=False):
+    num_lm = l_max * (l_max + 2) if 1 <= l_max <= 4 else 0
+    return (device.type == "cuda" and torch.version.hip is None
+            and hasattr(torch.library, "custom_op")
+            and dtype in (torch.float32, torch.float64)
+            and 1 <= l_max <= 4 and n_max >= 0
+            and (n_max + 1) * num_lm <= 1024
+            and not torch.are_deterministic_algorithms_enabled()
+            and spin_ops._extension() is not None)
 
 
 def supported(batch, l_max, n_max):
     rij = batch["rij_ang"]
-    return (batch.get("_fixed_spin_graph", False) and l_max == n_max == 4
-            and rij.is_cuda and rij.dtype == torch.float32 and torch.version.hip is None
-            and _HAS_TRITON and hasattr(torch.library, "custom_op")
-            and not torch.are_deterministic_algorithms_enabled()
-            and rij.shape[0] <= (2**31 - 1) // 24 and batch["N"] <= (2**31 - 1) // 120)
+    return supports_config(rij.device, rij.dtype, l_max, n_max,
+                           fixed_graph=batch.get("_fixed_spin_graph", False))
 
 
 def _lower_orders(order, m, imaginary, polynomial):
@@ -30,7 +41,7 @@ def _lower_orders(order, m, imaginary, polynomial):
         power = degree - m
         factor = polynomial[power] / basis[power]
         if factor:
-            # Lane 24 supplies the constant. L>0 starts at L²-1.
+            # Lane 24 supplies the constant. L>0 starts at L^2 - 1.
             offset = 2 * m - 1 + int(imaginary) if m else 0
             lane = degree * degree - 1 + offset if degree else 24
             terms.append((lane, factor))
@@ -47,7 +58,6 @@ def _derivative_map():
         for m in range(order + 1):
             z = Z_COEFFICIENT[order][m]
             for imaginary in range(2 if m else 1):
-                # Differentiate the real or imaginary part of Z(z) * (x + iy)^m.
                 components = (
                     (m - 1, imaginary, [m * c for c in z]),
                     (m - 1, not imaginary, [(m if imaginary else -m) * c for c in z]),
@@ -62,38 +72,38 @@ def _derivative_map():
 
 
 @lru_cache(None)
-def _device_map(device):
+def _device_map(device, dtype=torch.float32):
     indices, factors = _derivative_map()
-    return indices.to(device), factors.to(device=device, dtype=torch.float32)
+    return indices.to(device).contiguous(), factors.to(device=device, dtype=dtype).contiguous()
 
 
 def _check(pi, rij, inv, basis, weights, radial, radial_prime):
     edges = len(pi)
     if (pi.device != rij.device or pi.dtype != torch.int64 or pi.shape != (edges,)
-            or not rij.is_cuda or rij.dtype != torch.float32 or rij.shape != (edges, 3)
-            or weights.ndim != 3 or weights.shape[1:] != (5, 24)
-            or edges > (2**31 - 1) // 24 or len(weights) > (2**31 - 1) // 120):
-        raise ValueError("invalid L4 angular force indices, coordinates or weights")
-    for tensor, shape in ((inv, (edges,)), (basis, (edges, 24)), (weights, weights.shape),
-                          (radial, (edges, 5)), (radial_prime, (edges, 5))):
+            or not rij.is_cuda or rij.dtype not in (torch.float32, torch.float64)
+            or rij.shape != (edges, 3)
+            or weights.ndim != 3 or weights.shape[1] < 1
+            or weights.shape[2] not in (3, 8, 15, 24)
+            or weights.shape[1] * weights.shape[2] > 1024):
+        raise ValueError("invalid angular force indices, coordinates or weights")
+    r_ch, num_lm = weights.shape[1], weights.shape[2]
+    for tensor, shape in ((inv, (edges,)), (basis, (edges, num_lm)), (weights, weights.shape),
+                          (radial, (edges, r_ch)), (radial_prime, (edges, r_ch))):
         if tensor.device != rij.device or tensor.dtype != rij.dtype or tensor.shape != shape:
-            raise ValueError("invalid L4 angular force operand")
+            raise ValueError("invalid angular force operand")
 
 
 if hasattr(torch.library, "custom_op"):
     @torch.library.custom_op("torchnep::angular_force_l4", mutates_args=(), device_types="cuda")
     def _edge_force(pi: torch.Tensor, rij: torch.Tensor, inv: torch.Tensor, basis: torch.Tensor,
-                   weights: torch.Tensor, radial: torch.Tensor, radial_prime: torch.Tensor, ordered: bool) -> torch.Tensor:
-        from .structural_angular_kernels import edge_force as kernel
+                    weights: torch.Tensor, radial: torch.Tensor, radial_prime: torch.Tensor,
+                    ordered: bool) -> torch.Tensor:
         _check(pi, rij, inv, basis, weights, radial, radial_prime)
-        result = rij.new_empty(rij.shape)
-        if len(pi):
-            with torch.cuda.device(rij.device):
-                kernel[((len(pi) + 7) // 8,)](
-                    pi.contiguous(), rij.contiguous(), inv.contiguous(), basis.contiguous(), weights.contiguous(),
-                    radial.contiguous(), radial_prime.contiguous(), *_device_map(rij.device), result, len(pi), 8,
-                    num_warps=4, enable_fp_fusion=False)
-        return result
+        map_idx, map_fac = _device_map(rij.device, rij.dtype)
+        return spin_ops._extension().angular_edge_force_cuda(
+            pi.contiguous(), rij.contiguous(), inv.contiguous(), basis.contiguous(),
+            weights.contiguous(), radial.contiguous(), radial_prime.contiguous(),
+            map_idx, map_fac, ordered)
 
     def edge_force(pi, rij, inv, basis, weights, radial, radial_prime, ordered=False):
         return _edge_force(pi, rij, inv, basis, weights, radial, radial_prime, ordered)
@@ -106,25 +116,14 @@ if hasattr(torch.library, "custom_op"):
     def _backward(pi: torch.Tensor, rij: torch.Tensor, inv: torch.Tensor, basis: torch.Tensor,
                   weights: torch.Tensor, radial: torch.Tensor, radial_prime: torch.Tensor,
                   pull: torch.Tensor, ordered: bool) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        from .spin_density import center_map
-        from .structural_angular_kernels import center_adjoint, edge_adjoint
         _check(pi, rij, inv, basis, weights, radial, radial_prime)
         if pull.device != rij.device or pull.dtype != rij.dtype or pull.shape != rij.shape:
             raise ValueError("invalid angular force adjoint")
-        edges, centers = len(pi), len(weights)
-        dw, dg, dgp = (t.new_empty(t.shape) for t in (weights, radial, radial_prime))
-        with torch.cuda.device(rij.device):
-            order, starts = center_map(pi, centers, ordered)
-            angular_pull, radial_pull = (rij.new_empty((edges, 24)) for _ in range(2))
-            if edges:
-                edge_adjoint[((edges + 7) // 8,)](
-                    pi.contiguous(), rij.contiguous(), inv.contiguous(), basis.contiguous(), weights.contiguous(),
-                    pull.contiguous(), *_device_map(rij.device), angular_pull, radial_pull, dg, dgp, edges, 8,
-                    num_warps=4, enable_fp_fusion=False)
-            if centers:
-                center_adjoint[(centers, 5)](order, starts, radial.contiguous(), radial_prime.contiguous(),
-                                            angular_pull, radial_pull, dw, 16, ordered, num_warps=4, enable_fp_fusion=False)
-        return dw, dg, dgp
+        map_idx, map_fac = _device_map(rij.device, rij.dtype)
+        return tuple(spin_ops._extension().angular_edge_backward_cuda(
+            pi.contiguous(), rij.contiguous(), inv.contiguous(), basis.contiguous(),
+            weights.contiguous(), radial.contiguous(), radial_prime.contiguous(),
+            pull.contiguous(), map_idx, map_fac, ordered))
 
     @_backward.register_fake
     def _backward_fake(pi, rij, inv, basis, weights, radial, radial_prime, pull, ordered):
@@ -138,3 +137,62 @@ if hasattr(torch.library, "custom_op"):
         return (None, None, None, None, *_backward(*ctx.saved_tensors, pull, ctx.ordered), None)
 
     _edge_force.register_autograd(_weight_gradients, setup_context=_setup)
+
+    def angular_moments_supported(pi, gn, blm, centers):
+        return (
+            gn.is_cuda and blm.is_cuda and pi.is_cuda
+            and torch.version.hip is None
+            and gn.dtype == blm.dtype
+            and gn.dtype in (torch.float32, torch.float64)
+            and pi.dtype == torch.int64
+            and not blm.requires_grad
+            and 1 <= blm.shape[1] <= 32
+            and gn.shape[1] >= 1
+            and gn.shape[1] * blm.shape[1] <= 4096
+            and centers > 0
+            and not torch.are_deterministic_algorithms_enabled()
+            and spin_ops._extension() is not None
+        )
+
+    @torch.library.custom_op("torchnep::angular_moments_fwd", mutates_args=(), device_types="cuda")
+    def _angular_moments_fwd(pi: torch.Tensor, gn: torch.Tensor, blm: torch.Tensor,
+                             centers: int, ordered: bool) -> torch.Tensor:
+        return spin_ops._extension().angular_moments_fwd_cuda(
+            pi.contiguous(), gn.contiguous(), blm.contiguous(), int(centers), bool(ordered)
+        )
+
+    @_angular_moments_fwd.register_fake
+    def _angular_moments_fwd_fake(pi, gn, blm, centers, ordered):
+        return gn.new_empty((centers, gn.shape[1], blm.shape[1]))
+
+    @torch.library.custom_op("torchnep::angular_moments_bwd", mutates_args=(), device_types="cuda")
+    def _angular_moments_bwd(pi: torch.Tensor, grad_s: torch.Tensor, blm: torch.Tensor,
+                             ordered: bool) -> torch.Tensor:
+        return spin_ops._extension().angular_moments_bwd_cuda(
+            pi.contiguous(), grad_s.contiguous(), blm.contiguous(), bool(ordered)
+        )
+
+    @_angular_moments_bwd.register_fake
+    def _angular_moments_bwd_fake(pi, grad_s, blm, ordered):
+        return grad_s.new_empty((pi.shape[0], grad_s.shape[1]))
+
+    def _angular_moments_setup(ctx, inputs, output):
+        pi, gn, blm, centers, ordered = inputs
+        ctx.save_for_backward(pi, blm)
+        ctx.ordered = bool(ordered)
+
+    def _angular_moments_backward(ctx, grad_s):
+        pi, blm = ctx.saved_tensors
+        if torch.is_grad_enabled():
+            grad_gn = (grad_s[pi] * blm[:, None, :]).sum(-1)
+        else:
+            grad_gn = _angular_moments_bwd(pi, grad_s, blm, ctx.ordered)
+        return None, grad_gn, None, None, None
+
+    _angular_moments_fwd.register_autograd(_angular_moments_backward, setup_context=_angular_moments_setup)
+
+    def angular_moments(pi, gn, blm, centers, ordered=False):
+        return _angular_moments_fwd(pi, gn, blm, int(centers), bool(ordered))
+else:
+    def angular_moments_supported(pi, gn, blm, centers):
+        return False

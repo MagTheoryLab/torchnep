@@ -495,6 +495,294 @@ class StreamDataStore:
         self.has_virial = self.n_virial > 0
         self.has_mforces = self.n_mforces > 0
         self.has_tau = self.n_tau > 0
+        self._e_flag_np = np.asarray(self.has_energy_flag, dtype=bool)
+        self._f_flag_np = np.asarray(self.has_forces_flag, dtype=bool)
+        self._v_flag_np = np.asarray(self.has_virial_flag, dtype=bool)
+        self._m_flag_np = np.asarray(self.has_mforces_flag, dtype=bool) if self.has_spin else None
+        self._tau_flag_np = np.asarray(self.has_tau_flag, dtype=bool) if self.has_spin else None
+        self._gpu_resident = False
+        self._gpu_er = None
+        self._eval_graph_cache = {}
+        self._init_gpu_resident()
+
+    def _init_gpu_resident(self):
+        """Keep the shard resident on GPU when it comfortably fits in VRAM.
+
+        Eliminates CPU collate, pinned staging allocations, and PCIe H2D traffic
+        via a 3-kernel GPU gather directly into exact or static graph buffers.
+        """
+        mode = os.environ.get("TORCHNEP_GPU_RESIDENT", "auto").strip().lower()
+        if mode in ("0", "false", "no", "off"):
+            return
+        if (self.device.type != "cuda" or torch.version.hip is not None
+                or self.contrast_specs is not None or self.n == 0):
+            return
+        if int(self._nat.max()) >= 2**31 - 1:
+            return
+        from . import spin_ops
+        if spin_ops._extension() is None:
+            return
+        # Estimate resident footprint (pair indices stored as int32).
+        est = (
+            self._at_all.numel() * 8
+            + self._f_all.numel() * self._f_all.element_size()
+            + self._v_all.numel() * self._v_all.element_size()
+            + self._rij_r_all.numel() * self._rij_r_all.element_size()
+            + self._rij_a_all.numel() * self._rij_a_all.element_size()
+            + (self._pi_r_all.numel() + self._pj_r_all.numel()
+               + self._pi_a_all.numel() + self._pj_a_all.numel()) * 4
+        )
+        if self.has_spin:
+            est += (self._spins_all.numel() * 4) * self._spins_all.element_size()
+            if not self._same_spin_edges:
+                est += (self._rij_s_all.numel() * self._rij_s_all.element_size()
+                        + (self._pi_s_all.numel() + self._pj_s_all.numel()) * 4)
+        try:
+            free_bytes, _ = torch.cuda.mem_get_info(self.device)
+        except Exception:
+            return
+        cap_frac = 0.75 if mode in ("1", "true", "yes", "on") else 0.45
+        if est > int(free_bytes * cap_frac):
+            return
+        dev = self.device
+        dt = self.dtype
+        try:
+            self._gpu_nat_cum = torch.from_numpy(self._nat_cum).to(dev)
+            self._gpu_nrad_cum = torch.from_numpy(self._nrad_cum).to(dev)
+            self._gpu_nang_cum = torch.from_numpy(self._nang_cum).to(dev)
+            self._gpu_e = self._energy_t.to(dev)
+            self._gpu_na = self._nat_t.to(dtype=dt, device=dev)
+            self._gpu_em = self._e_flag_t.to(dev)
+            self._gpu_ew = self._energy_weight_t.to(dev)
+            self._gpu_elw = self._energy_loss_weight_t.to(dev)
+            self._gpu_v = self._v_all.to(dtype=dt, device=dev)
+            self._gpu_vm = self._v_flag_t.to(dev)
+            self._gpu_vol = self._vol_cpu.to(dev)
+            self._gpu_at = self._at_all.to(dev)
+            self._gpu_f = self._f_all.to(dev)
+            self._gpu_fflag = self._f_flag_t.to(dev)
+            self._gpu_pi_r = self._pi_r_all.to(dtype=torch.int32, device=dev)
+            self._gpu_pj_r = self._pj_r_all.to(dtype=torch.int32, device=dev)
+            self._gpu_rij_r = self._rij_r_all.to(dev)
+            self._gpu_pi_a = self._pi_a_all.to(dtype=torch.int32, device=dev)
+            self._gpu_pj_a = self._pj_a_all.to(dtype=torch.int32, device=dev)
+            self._gpu_rij_a = self._rij_a_all.to(dev)
+            self._empty_f = torch.empty(0, dtype=dt, device=dev)
+            self._empty_b = torch.empty(0, dtype=torch.bool, device=dev)
+            self._empty_i64 = torch.empty(0, dtype=torch.int64, device=dev)
+            self._empty_i32 = torch.empty(0, dtype=torch.int32, device=dev)
+            if self.has_spin:
+                self._gpu_rg = self._response_group_t.to(dev)
+                self._gpu_sp = self._spins_all.to(dev)
+                self._gpu_mf = self._mforces_all.to(dev)
+                self._gpu_mflag = self._m_flag_t.to(dev)
+                self._gpu_tau = self._tau_all.to(dev)
+                self._gpu_tflag = self._tau_flag_t.to(dev)
+                self._gpu_tan = self._tangent_all.to(dev)
+                if self._same_spin_edges:
+                    self._gpu_nspin_cum = self._gpu_nrad_cum
+                    self._gpu_pi_s = self._gpu_pi_r
+                    self._gpu_pj_s = self._gpu_pj_r
+                    self._gpu_rij_s = self._gpu_rij_r
+                else:
+                    self._gpu_nspin_cum = torch.from_numpy(self._nspin_cum).to(dev)
+                    self._gpu_pi_s = self._pi_s_all.to(dtype=torch.int32, device=dev)
+                    self._gpu_pj_s = self._pj_s_all.to(dtype=torch.int32, device=dev)
+                    self._gpu_rij_s = self._rij_s_all.to(dev)
+            else:
+                self._gpu_nspin_cum = self._empty_i64
+                self._gpu_rg = self._empty_i64
+                self._gpu_sp = self._empty_f
+                self._gpu_mf = self._empty_f
+                self._gpu_mflag = self._empty_b
+                self._gpu_tau = self._empty_f
+                self._gpu_tflag = self._empty_b
+                self._gpu_tan = self._empty_f
+                self._gpu_pi_s = self._empty_i32
+                self._gpu_pj_s = self._empty_i32
+                self._gpu_rij_s = self._empty_f
+            # 8-slot pinned ring buffer for tiny per-batch frame/offset metadata (~3 KB).
+            self._meta_cap = 0
+            self._meta_hosts = None
+            self._meta_events = [torch.cuda.Event() for _ in range(8)]
+            self._meta_slot = 0
+            self._meta_dev = None
+            self._gpu_resident = True
+        except torch.cuda.OutOfMemoryError:
+            self._gpu_resident = False
+            for attr in list(self.__dict__.keys()):
+                if attr.startswith("_gpu_"):
+                    delattr(self, attr)
+            self._gpu_er = None
+
+    def _ensure_meta_ring(self, meta_len: int):
+        if meta_len > self._meta_cap:
+            cap = max(meta_len, 4096)
+            self._meta_hosts = [
+                torch.empty(cap, dtype=torch.int64, pin_memory=True)
+                for _ in range(8)
+            ]
+            self._meta_dev = torch.empty(cap, dtype=torch.int64, device=self.device)
+            self._meta_events = [torch.cuda.Event() for _ in range(8)]
+            self._meta_slot = 0
+            self._meta_cap = cap
+
+    def gather_gpu_batch(self, indices: List[int], *, target_static=None,
+                         radii=None, shared_spin_edges: bool = False):
+        """Assemble a batch directly on GPU via gpu_gather_batch."""
+        from . import spin_ops
+        idx = np.asarray(indices, dtype=np.int64)
+        B = int(idx.shape[0])
+        nat = self._nat[idx]
+        nr = self._nrad[idx]
+        na = self._nang[idx]
+        use_shared_spin = self.has_spin and (shared_spin_edges or self._same_spin_edges)
+
+        atom_off = np.empty(B + 1, dtype=np.int64)
+        atom_off[0] = 0
+        np.cumsum(nat, out=atom_off[1:])
+        rad_off = np.empty(B + 1, dtype=np.int64)
+        rad_off[0] = 0
+        np.cumsum(nr, out=rad_off[1:])
+        ang_off = np.empty(B + 1, dtype=np.int64)
+        ang_off[0] = 0
+        np.cumsum(na, out=ang_off[1:])
+
+        N_real = int(atom_off[B])
+        Er_real = int(rad_off[B])
+        Ea_real = int(ang_off[B])
+
+        if self.has_spin and not use_shared_spin:
+            ns = self._nspin[idx]
+            spin_off = np.empty(B + 1, dtype=np.int64)
+            spin_off[0] = 0
+            np.cumsum(ns, out=spin_off[1:])
+            Es_real = int(spin_off[B])
+            meta_len = 5 * B + 4
+        else:
+            spin_off = None
+            Es_real = Er_real if self.has_spin else 0
+            meta_len = 4 * B + 3
+
+        self._ensure_meta_ring(meta_len)
+        slot = self._meta_slot
+        self._meta_slot = (slot + 1) & 7
+        self._meta_events[slot].synchronize()
+        host_buf = self._meta_hosts[slot]
+        host_np = host_buf.numpy()
+        p = 0
+        host_np[p:p + B] = idx; p += B
+        host_np[p:p + B + 1] = atom_off; p += B + 1
+        host_np[p:p + B + 1] = rad_off; p += B + 1
+        host_np[p:p + B + 1] = ang_off; p += B + 1
+        if spin_off is not None:
+            host_np[p:p + B + 1] = spin_off; p += B + 1
+
+        dev_meta = self._meta_dev[:meta_len]
+        dev_meta.copy_(host_buf[:meta_len], non_blocking=True)
+        self._meta_events[slot].record()
+
+        q = 0
+        t_ids = dev_meta[q:q + B]; q += B
+        t_aoff = dev_meta[q:q + B + 1]; q += B + 1
+        t_roff = dev_meta[q:q + B + 1]; q += B + 1
+        t_xoff = dev_meta[q:q + B + 1]; q += B + 1
+        t_soff = dev_meta[q:q + B + 1] if spin_off is not None else t_roff
+
+        has_er = self._gpu_er is not None
+        dev = self.device
+        dt = self.dtype
+
+        if target_static is not None:
+            dst = target_static
+            rc_r = float(radii["rad"]) if radii else float(self._rc_r)
+            rc_a = float(radii["ang"]) if radii else float(self._rc_a)
+            rc_s = float(radii["spin"]) if radii else float(self._rc_r)
+        else:
+            dst = {
+                "N": N_real, "num_structures": B,
+                "has_e": bool(self._e_flag_np[idx].any()),
+                "has_f": bool(self._f_flag_np[idx].any()),
+                "has_v": bool(self._v_flag_np[idx].any()),
+                "atom_types": torch.empty(N_real, dtype=torch.int64, device=dev),
+                "struct_idx": torch.empty(N_real, dtype=torch.int64, device=dev),
+                "pair_i_rad": torch.empty(Er_real, dtype=torch.int64, device=dev),
+                "pair_j_rad": torch.empty(Er_real, dtype=torch.int64, device=dev),
+                "rij_rad": torch.empty((Er_real, 3), dtype=dt, device=dev),
+                "pair_i_ang": torch.empty(Ea_real, dtype=torch.int64, device=dev),
+                "pair_j_ang": torch.empty(Ea_real, dtype=torch.int64, device=dev),
+                "rij_ang": torch.empty((Ea_real, 3), dtype=dt, device=dev),
+                "energy": torch.empty(B, dtype=dt, device=dev),
+                "natoms": torch.empty(B, dtype=dt, device=dev),
+                "energy_mask": torch.empty(B, dtype=torch.bool, device=dev),
+                "energy_weight": torch.empty(B, dtype=dt, device=dev),
+                "energy_loss_weight": torch.empty(B, dtype=dt, device=dev),
+                "forces": torch.empty((N_real, 3), dtype=dt, device=dev),
+                "force_mask": torch.empty(N_real, dtype=torch.bool, device=dev),
+                "virial": torch.empty((B, 9), dtype=dt, device=dev),
+                "virial_mask": torch.empty(B, dtype=torch.bool, device=dev),
+                "volumes": torch.empty(B, dtype=dt, device=dev),
+            }
+            if has_er:
+                dst["energy_residual"] = torch.empty(B, dtype=dt, device=dev)
+            if self.has_spin:
+                dst["has_m"] = bool(self._m_flag_np[idx].any())
+                dst["has_tau"] = bool(self._tau_flag_np[idx].any())
+                dst["spins"] = torch.empty((N_real, 3), dtype=dt, device=dev)
+                dst["spin_tangent"] = torch.empty((N_real, 3), dtype=dt, device=dev)
+                dst["mforces"] = torch.empty((N_real, 3), dtype=dt, device=dev)
+                dst["mforce_mask"] = torch.empty(N_real, dtype=torch.bool, device=dev)
+                dst["tau"] = torch.empty((N_real, 3), dtype=dt, device=dev)
+                dst["tau_mask"] = torch.empty(N_real, dtype=torch.bool, device=dev)
+                dst["response_group_ids"] = torch.empty(B, dtype=torch.int64, device=dev)
+                if use_shared_spin:
+                    dst["pair_i_spin"] = dst["pair_i_rad"]
+                    dst["pair_j_spin"] = dst["pair_j_rad"]
+                    dst["rij_spin"] = dst["rij_rad"]
+                else:
+                    dst["pair_i_spin"] = torch.empty(Es_real, dtype=torch.int64, device=dev)
+                    dst["pair_j_spin"] = torch.empty(Es_real, dtype=torch.int64, device=dev)
+                    dst["rij_spin"] = torch.empty((Es_real, 3), dtype=dt, device=dev)
+            rc_r, rc_a, rc_s = float(self._rc_r), float(self._rc_a), float(self._rc_r)
+
+        spin_ops._extension().gpu_gather_batch(
+            t_ids, t_aoff, t_roff, t_xoff, t_soff,
+            N_real, Er_real, Ea_real, Es_real,
+            rc_r, rc_a, rc_s,
+            self.has_spin, use_shared_spin, has_er,
+            self._gpu_nat_cum, self._gpu_nrad_cum, self._gpu_nang_cum, self._gpu_nspin_cum,
+            self._gpu_e, self._gpu_er if has_er else self._empty_f,
+            self._gpu_na, self._gpu_em, self._gpu_ew, self._gpu_elw,
+            self._gpu_v, self._gpu_vm, self._gpu_vol, self._gpu_rg,
+            self._gpu_at, self._gpu_f, self._gpu_fflag,
+            self._gpu_sp, self._gpu_mf, self._gpu_mflag,
+            self._gpu_tau, self._gpu_tflag, self._gpu_tan,
+            self._gpu_pi_r, self._gpu_pj_r, self._gpu_rij_r,
+            self._gpu_pi_a, self._gpu_pj_a, self._gpu_rij_a,
+            self._gpu_pi_s, self._gpu_pj_s, self._gpu_rij_s,
+            dst["energy"], dst["energy_residual"] if has_er else self._empty_f,
+            dst["natoms"], dst["energy_mask"], dst["energy_weight"], dst["energy_loss_weight"],
+            dst["virial"], dst["virial_mask"], dst["volumes"],
+            dst["response_group_ids"] if self.has_spin else self._empty_i64,
+            dst["atom_types"], dst["struct_idx"], dst["forces"], dst["force_mask"],
+            dst["spins"] if self.has_spin else self._empty_f,
+            dst["mforces"] if self.has_spin else self._empty_f,
+            dst["mforce_mask"] if self.has_spin else self._empty_b,
+            dst["tau"] if self.has_spin else self._empty_f,
+            dst["tau_mask"] if self.has_spin else self._empty_b,
+            dst["spin_tangent"] if self.has_spin else self._empty_f,
+            dst["pair_i_rad"], dst["pair_j_rad"], dst["rij_rad"],
+            dst["pair_i_ang"], dst["pair_j_ang"], dst["rij_ang"],
+            dst["pair_i_spin"] if (self.has_spin and not use_shared_spin) else self._empty_i64,
+            dst["pair_j_spin"] if (self.has_spin and not use_shared_spin) else self._empty_i64,
+            dst["rij_spin"] if (self.has_spin and not use_shared_spin) else self._empty_f,
+        )
+        if target_static is None:
+            (dst["fk_rad"], dst["fkp_rad"], dst["d12inv_rad"],
+             dst["fk_ang"], dst["fkp_ang"], dst["d12inv_ang"],
+             dst["blm"]) = self._basis_fn(dst["rij_rad"], dst["rij_ang"])
+            return dst
+        return None
 
     def _cat(self, t, indices, cum):
         """Concatenate the per-frame slices of ``t`` for ``indices`` (CPU)."""
@@ -637,8 +925,18 @@ class StreamDataStore:
         residual = [energy - counts @ reference if has_energy else 0.0
                     for energy, counts, has_energy in zip(
                         self.energy, self.type_counts, self.has_energy_flag)]
+        had_er = self._energy_residual_t is not None
         self._energy_residual_t = torch.as_tensor(residual, dtype=self.dtype)
         self._frozen_inputs = None
+        if self._gpu_resident:
+            if self._gpu_er is not None and self._gpu_er.shape == self._energy_residual_t.shape:
+                self._gpu_er.copy_(self._energy_residual_t)
+            else:
+                self._gpu_er = self._energy_residual_t.to(self.device)
+            if not had_er:
+                self._eval_graph_cache.clear()
+        else:
+            self._eval_graph_cache.clear()
 
     def compile_basis(self):
         """torch.compile the per-batch basis compute (~4x fewer kernel
@@ -679,8 +977,9 @@ class StreamDataStore:
         return batch
 
     def collate(self, indices: List[int]) -> Dict:
-        """Assemble one batch on the CPU, ship it to the device, and compute
-        the batch's basis there. Returns the collated batch dict."""
+        """Assemble one batch (on GPU if resident, else CPU+H2D) and compute basis."""
+        if self._gpu_resident:
+            return self.gather_gpu_batch(indices)
         return self._finalize(self._assemble_cpu(indices))
 
 
@@ -725,7 +1024,8 @@ def iter_collated(data_store, index_lists, *, layout=None):
 
     For any other store this is a plain sequential collate loop.
     """
-    if not isinstance(data_store, StreamDataStore) or len(index_lists) <= 1:
+    if (not isinstance(data_store, StreamDataStore) or len(index_lists) <= 1
+            or (layout is None and getattr(data_store, "_gpu_resident", False))):
         for idx in index_lists:
             yield data_store.collate(idx)
         return
@@ -1868,15 +2168,72 @@ def _accumulate_true_loss_sums(data_store, batch_size, raw_model,
                     has_forces, has_virial, has_mforce, has_tau))
 
             stream = getattr(data_store, "eval_graph_stream", None)
+            use_gpu_res = getattr(data_store, "_gpu_resident", False)
             graph = None
-            if stream is not None:
+            cached_eval = None
+            if stream is not None and use_gpu_res:
+                cache_key = (
+                    id(raw_model),
+                    batch_size, has_forces, has_virial, has_mforce, has_tau,
+                    backend, use_autograd_forces,
+                    data_store._energy_residual_t is not None,
+                    id(compute_props_cached),
+                )
+                cached_eval = data_store._eval_graph_cache.get(cache_key)
+                if cached_eval is not None:
+                    graph, eval_totals, eval_indices = cached_eval
+                    eval_totals.zero_()
+                else:
+                    # Frozen squared-error sums are invariant to batch partition/order.
+                    # Snake-balance by (nrad + nat) so eval_graph activates with ~1% padding
+                    # even on size-grouped datasets, and scale up eval_bs when GPU memory allows.
+                    eff_bs = batch_size
+                    try:
+                        free_bytes, _ = torch.cuda.mem_get_info(data_store.device)
+                    except Exception:
+                        free_bytes = 0
+                    if free_bytes >= 4 * (1 << 30):
+                        for cand in (256, 128):
+                            if cand > eff_bs and data_store.n >= 32 * cand:
+                                eff_bs = cand
+                                break
+                    nb = (data_store.n + eff_bs - 1) // eff_bs
+                    if nb >= 32 and hasattr(data_store, "_nrad") and hasattr(data_store, "_nat"):
+                        order = np.argsort(data_store._nrad + data_store._nat, kind="mergesort")
+                        bal_indices = [[] for _ in range(nb)]
+                        for k, idx in enumerate(order.tolist()):
+                            row, col = divmod(k, nb)
+                            bal_indices[col if (row % 2 == 0) else (nb - 1 - col)].append(idx)
+                    else:
+                        bal_indices = [list(range(s, min(s + eff_bs, data_store.n)))
+                                       for s in range(0, data_store.n, eff_bs)]
+                    from .cuda_step_graph import SpinStepGraph
+                    graph = SpinStepGraph.for_epoch(
+                        data_store, bal_indices, raw_model.spin_cutoff[0],
+                        allow_partial=True)
+                    if graph is not None:
+                        eval_indices = bal_indices
+                        graph.configure_radial(raw_model, backend, has_forces or has_virial)
+                        eval_totals = torch.zeros(13, dtype=torch.float64, device=sum_device)
+                        data_store._eval_graph_cache[cache_key] = (graph, eval_totals, eval_indices)
+            elif stream is not None:
                 from .cuda_step_graph import SpinStepGraph
-                graph = SpinStepGraph.for_epoch(data_store, eval_indices, raw_model.spin_cutoff[0])
+                graph = SpinStepGraph.for_epoch(
+                    data_store, eval_indices, raw_model.spin_cutoff[0],
+                    allow_partial=True)
                 if graph is not None:
                     graph.configure_radial(raw_model, backend, has_forces or has_virial)
+
             if graph is None:
                 for batch in iter_collated(data_store, eval_indices):
                     evaluate(batch)
+            elif use_gpu_res:
+                def eval_into_cached(batch):
+                    evaluate(batch, eval_totals)
+                with graph.stream_scope(stream):
+                    for idx in eval_indices:
+                        graph.run_gpu(idx, eval_into_cached)
+                totals.add_(eval_totals)
             else:
                 with graph.stream_scope(stream):
                     if not graph.evaluate_cached_pair(len(eval_indices), batch_size, evaluate, totals):
@@ -2877,28 +3234,40 @@ def train_nep(
 
     train_t0 = time.time()
 
+    from . import spin_ops
+    fused_opt = (
+        None if config["joint_rank4"]
+        else spin_ops.FusedClipAMSGrad.maybe_create(optimizer, max_grad_norm)
+    )
     # Non-finite-gradient guard flavour: with a fused CUDA optimizer the
-    # skip runs GPU-side via the AMP found_inf hook (no per-step host
-    # sync — the sync otherwise costs a full launch-pipeline stall every
-    # step); anywhere else the classic synchronous check runs.
-    async_guard = (not config["joint_rank4"] and dev.type == "cuda"
-                   and optimizer.param_groups[0].get("fused", False)
-                   and getattr(optimizer, "_step_supports_amp_scaling",
-                               False))
+    # skip runs GPU-side (no per-step host sync — the sync otherwise costs
+    # a full launch-pipeline stall every step); anywhere else the classic
+    # synchronous check runs.
+    async_guard = (
+        fused_opt is not None
+        or (not config["joint_rank4"] and dev.type == "cuda"
+            and optimizer.param_groups[0].get("fused", False)
+            and getattr(optimizer, "_step_supports_amp_scaling", False))
+    )
 
     batch_objective = _batch_objective
     if compile_on and raw_model.spin_mode:
         batch_objective = torch.compile(_batch_objective, dynamic=True)
 
-    # The graph records one ordinary optimizer step. Stages with additional
-    # response/SWA updates and partially labelled batches use the general loop.
+    # The graph records one ordinary optimizer step (FP32 & FP64, with or
+    # without ZBL, Stage 1 & Stage 2 when response batches are not active).
     nframes = data_store.n
     capture_updates = (
         compile_on and raw_model.spin_mode and async_guard and not use_autograd_forces
-        and torch.version.hip is None and dtype == torch.float32
-        and raw_model.zbl is None and not raw_model.spin_has_typewise_cutoff
+        and torch.version.hip is None and not raw_model.spin_has_typewise_cutoff
         and nframes >= 32 * min(batch_size, eval_batch_size))
     update_stream = torch.cuda.Stream(device=dev) if capture_updates else None
+    acc = torch.zeros(2 if raw_model.spin_mode else 9, dtype=torch.float64, device=dev)
+    static_metrics = torch.zeros_like(acc)
+    max_gn_t = torch.zeros((), dtype=dtype, device=dev)
+    n_bad_t = torch.zeros((), dtype=dtype, device=dev)
+    cached_train_graph = None
+    cached_train_key = None
 
     try:
         for epoch in range(start_epoch, num_epochs + 1):
@@ -2913,14 +3282,11 @@ def train_nep(
             g.manual_seed(run_seed + epoch)
             perm = torch.randperm(n_structs, generator=g).tolist()
 
-            # Metric accumulators live on the DEVICE and are fetched once
-            # per epoch — per-step .item() reads would stall the launch
-            # pipeline (the CPU must run a full step ahead of the GPU for
-            # the streamed collate + kernel launches to hide).
-            # Spin metrics come from the frozen pass; keep only the offset fit.
-            acc = torch.zeros(2 if raw_model.spin_mode else 9, dtype=torch.float64, device=dev)
-            max_gn_t = torch.zeros((), dtype=dtype, device=dev)
-            n_bad_t = torch.zeros((), dtype=dtype, device=dev)
+            # Metric accumulators live at fixed DEVICE addresses so captured
+            # CUDA graphs can be reused across epochs without recapture.
+            acc.zero_()
+            max_gn_t.zero_()
+            n_bad_t.zero_()
 
             in_stage2 = stage2 and epoch >= start_stage2
             if in_stage2:
@@ -3019,18 +3385,34 @@ def train_nep(
             if _PROF and dev.type == "cuda":
                 torch.cuda.reset_peak_memory_stats()
             _t_loop0 = time.perf_counter()
+            do_swa = in_stage2 and swa_model is not None and epoch >= swa_start
             graph = None
-            if capture_updates and not in_stage2 and not response_batches:
-                from .cuda_step_graph import SpinStepGraph
-                graph = SpinStepGraph.for_epoch(data_store, batch_indices, raw_model.spin_cutoff[0])
-                if graph is not None:
-                    graph.configure_radial(raw_model, train_backend, has_forces or has_virial)
+            train_key = (
+                cur_pref_e, cur_pref_f, cur_pref_v, cur_pref_m, cur_pref_tau,
+                has_forces, has_virial, has_mforces, has_tau,
+            )
+            if capture_updates and not response_batches:
+                if (cached_train_graph is not None
+                        and cached_train_key == train_key
+                        and cached_train_graph.fits(data_store, batch_indices)):
+                    graph = cached_train_graph
+                else:
+                    from .cuda_step_graph import SpinStepGraph
+                    graph = SpinStepGraph.for_epoch(
+                        data_store, batch_indices, raw_model.spin_cutoff[0], headroom=0.05)
+                    if graph is not None:
+                        graph.configure_radial(raw_model, train_backend, has_forces or has_virial)
+                        cached_train_graph = graph
+                        cached_train_key = train_key
+            if fused_opt is not None:
+                fused_opt.prepare_epoch(allocate_grads=(graph is not None))
             for store in (data_store, valid_store):
                 if store is not None:
-                    store.eval_graph_stream = update_stream if not in_stage2 else None
-                    store._retain_frozen_inputs = epoch < num_epochs and update_stream is not None
-                    if in_stage2:
-                        store._frozen_inputs = None
+                    store.eval_graph_stream = update_stream
+                    store._retain_frozen_inputs = (
+                        epoch < num_epochs and update_stream is not None
+                        and not getattr(store, "_gpu_resident", False)
+                    )
 
             def step(batch):
                 batch["need_mforce"] = has_mforces
@@ -3076,6 +3458,19 @@ def train_nep(
                             * curve_loss
                         )
 
+                if fused_opt is not None:
+                    if graph is not None:
+                        fused_opt.zero_grads()
+                    else:
+                        optimizer.zero_grad(set_to_none=True)
+                    loss.backward()
+                    static_metrics.copy_(metrics)
+                    fused_opt.step(n_bad_t, max_gn_t, use_flat_grad=False,
+                                   acc_t=acc, metrics_t=static_metrics)
+                    if do_swa and graph is None:
+                        swa_model.update_parameters(raw_model)
+                    return
+
                 optimizer.zero_grad(set_to_none=True)
                 loss.backward()
 
@@ -3088,14 +3483,6 @@ def train_nep(
                         if p.grad is not None))
 
                 if async_guard:
-                    # Non-finite-gradient protection WITHOUT a host sync:
-                    # the fused Adam kernel skips the whole update GPU-side
-                    # when ``found_inf`` is nonzero (the AMP mechanism), so
-                    # the parameters are protected exactly as with the
-                    # synchronous skip. Divergence from the sync path only
-                    # on the (pathological, ~never) bad step itself: SWA
-                    # still averages the (unchanged) weights, and that
-                    # step's metrics are excluded via the same flag.
                     bad = (~torch.isfinite(gn_t)).to(dtype)
                     optimizer.found_inf = bad
                     optimizer.step()
@@ -3113,35 +3500,41 @@ def train_nep(
                         **({"responses": joint_response} if joint_response else {}))
                     ok_f = 1.0
 
-                if (in_stage2 and swa_model is not None
-                        and epoch >= swa_start):
+                if do_swa and graph is None:
                     swa_model.update_parameters(raw_model)
 
-                # Device-side metric accumulation — one fused add per step,
-                # fetched once per epoch. Bad steps contribute zero via ok_f
-                # (consistently for sums AND counts).
                 acc.add_(ok_f * metrics)
                 torch.maximum(max_gn_t, torch.nan_to_num(gn_t, 0.0, 0.0, 0.0), out=max_gn_t)
 
             stream_scope = graph.stream_scope(update_stream) if graph else contextlib.nullcontext()
             capture_flags = []
-            if graph is not None:
+            if graph is not None and fused_opt is None:
                 capture_flags = [group["capturable"] for group in optimizer.param_groups]
                 for group in optimizer.param_groups:
                     group["capturable"] = True
             try:
                 with stream_scope:
-                    batches = (iter_collated(data_store, batch_indices) if graph is None
-                               else iter_collated(data_store, batch_indices, layout=graph))
-                    for batch_index, batch in enumerate(_timed_iter(
-                            batches, _tp, _PROF >= 2 and dev.type == "cuda")):
-                        if graph is None:
-                            step(batch)
-                        else:
-                            graph.run(batch, step)
+                    if graph is not None and getattr(data_store, "_gpu_resident", False):
+                        for batch_index, idx in enumerate(batch_indices):
+                            graph.run_gpu(idx, step)
+                            if do_swa:
+                                swa_model.update_parameters(raw_model)
+                    else:
+                        batches = (iter_collated(data_store, batch_indices) if graph is None
+                                   else iter_collated(data_store, batch_indices, layout=graph))
+                        for batch_index, batch in enumerate(_timed_iter(
+                                batches, _tp, _PROF >= 2 and dev.type == "cuda")):
+                            if graph is None:
+                                step(batch)
+                            else:
+                                graph.run(batch, step)
+                                if do_swa:
+                                    swa_model.update_parameters(raw_model)
             finally:
                 for group, flag in zip(optimizer.param_groups, capture_flags):
                     group["capturable"] = flag
+            if fused_opt is not None:
+                fused_opt.sync_step_to_state()
             if graph is not None and _PROF:
                 _log(f"  [prof] replayed {graph.replayed}/{graph.steps} CUDA training steps")
 

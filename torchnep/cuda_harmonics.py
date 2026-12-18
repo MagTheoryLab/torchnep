@@ -24,7 +24,7 @@ def _extension():
         if _EXTENSION is None:
             from torch.utils.cpp_extension import load
             _EXTENSION = load(
-                name="torchnep_harmonics_v2",
+                name="torchnep_harmonics",
                 sources=[str(Path(__file__).with_name("csrc") / name)
                          for name in ("harmonics.cpp", "harmonics.cu", "spin_density_edge.cu")],
                 extra_cflags=["-O3"],
@@ -108,7 +108,7 @@ def harmonic_basis_and_derivatives(xyz, lmax, structural=False, *, projection=No
     if xyz.is_cuda and lmax <= 4 and os.environ.get('TORCHNEP_CUDA_HARMONICS','1') != '0':
         if projection is not None:
             scale, live = projection
-            if lmax == 2 and not structural and flat.dtype == torch.float32:
+            if lmax == 2 and not structural and flat.dtype in (torch.float32, torch.float64):
                 return _extension().projected_l2(flat, scale.contiguous(), live.contiguous())
             return _extension().projected_jacobian(flat, c, powers, offsets,
                                                    scale.contiguous(), live.contiguous())

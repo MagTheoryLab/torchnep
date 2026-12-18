@@ -547,6 +547,7 @@ class NEPModel(nn.Module):
                 backend=backend,
                 has_q_123=self.has_q_123, has_q_233=self.has_q_233,
                 has_q_134=self.has_q_134,
+                ordered_centers=bool(batch.get("_ordered_centers", False)),
             )
         else:
             q = ops.compute_descriptors_cached(
@@ -563,6 +564,7 @@ class NEPModel(nn.Module):
                 backend=backend,
                 has_q_123=self.has_q_123, has_q_233=self.has_q_233,
                 has_q_134=self.has_q_134,
+                ordered_centers=bool(batch.get("_ordered_centers", False)),
             )
             s = gn_ang = None
 
@@ -591,11 +593,10 @@ class NEPModel(nn.Module):
         w1s = torch.stack([n.w1 for n in self.fitting_nets])   # (T, H)
         T = self.num_types
         at = batch["atom_types"]
-        if batch.get("_fixed_spin_graph", False):
-            from . import element_fit
-            if element_fit.supported(q_scaled, at, w0s):
-                energy, derivative = element_fit.ElementFit.apply(q_scaled, at, w0s, b0s, w1s)
-                return energy - self.b1, derivative * self.q_scaler
+        from . import element_fit
+        if element_fit.supported(q_scaled, at, w0s):
+            energy, derivative = element_fit.ElementFit.apply(q_scaled, at, w0s, b0s, w1s)
+            return energy - self.b1, derivative * self.q_scaler
         need_grad = torch.is_grad_enabled() and w0s.requires_grad
         if need_grad and (T <= 32 or torch.version.hip is not None):
             oh = torch.nn.functional.one_hot(at, T).to(dtype)  # (N, T)
@@ -750,29 +751,33 @@ class NEPModel(nn.Module):
         basis = batch['spin_basis']
         pi, pj = batch['pair_i_spin'], batch['pair_j_spin']
         gn_rad = gnp_rad = gn_ang = gnp_ang = gn_spin = gnp_spin = None
-        paired = (batch.get('_shared_radial_basis', False) and not batch.get('_direct_radial', False) and derivative and backend == "mulsum"
-                and self.l_max_3b > 0 and batch['rij_rad'].shape[0] <= (2**31 - 1) // 9
-                and batch['rij_ang'].shape[0] <= (2**31 - 1) // 9
+        paired = (not batch.get('_direct_radial', False) and derivative and backend == "mulsum"
+                and self.l_max_3b > 0
+                and batch.get('fk_rad') is not None and batch.get('fkp_rad') is not None
+                and batch.get('fk_ang') is not None and batch.get('fkp_ang') is not None
+                and basis.get('fk') is not None and basis.get('fkp') is not None
                 and pair_contraction.supported(batch['fk_rad'], self.c_param_2, paired=True)
                 and pair_contraction.supported(batch['fk_ang'], self.c_param_3, paired=True)
                 and pair_contraction.supported(basis['fk'], self.spin_descriptor.c_spin, paired=True))
         if paired or batch.get('_direct_radial', False):
             types_count = self.c_param_2.shape[0]
-            radial_pair = types[pi] * types_count + types[pj]
+            radial_pair = types[batch['pair_i_rad']] * types_count + types[batch['pair_j_rad']]
             angular_pair = types[batch['pair_i_ang']] * types_count + types[batch['pair_j_ang']]
             if batch.get("_direct_angular", False):
                 from .direct_projection import project_angular
                 gn_ang, gnp_ang, inverse, harmonics, _ = project_angular(
-                    batch["rij_ang"], angular_pair, self.c_param_3, self.rc_angular)
+                    batch["rij_ang"], angular_pair, self.c_param_3, self.rc_angular, self.l_max_3b)
                 batch = dict(batch, d12inv_ang=inverse, blm=harmonics)
             else:
                 gn_ang, gnp_ang = pair_contraction.paired_filter(
                     batch['fk_ang'], batch['fkp_ang'], angular_pair, self.c_param_3)
             if paired:
+                spin_pair = (radial_pair if (pi is batch['pair_i_rad'] and pj is batch['pair_j_rad'])
+                             else types[pi] * types_count + types[pj])
                 gn_rad, gnp_rad = pair_contraction.paired_filter(
                     batch['fk_rad'], batch['fkp_rad'], radial_pair, self.c_param_2)
                 gn_spin, gnp_spin = pair_contraction.paired_filter(
-                    basis['fk'], basis['fkp'], radial_pair, self.spin_descriptor.c_spin)
+                    basis['fk'], basis['fkp'], spin_pair, self.spin_descriptor.c_spin)
             else:
                 from .direct_projection import project
                 gn_rad, gnp_rad, gn_spin, gnp_spin, _ = project(

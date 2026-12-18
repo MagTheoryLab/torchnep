@@ -18,7 +18,8 @@ def test_shared_radial_basis_preserves_spin_distance_clamp(distance, cutoff, eli
 
 
 @pytest.mark.skipif(not torch.cuda.is_available() or torch.version.hip is not None
-                    or not hasattr(pair_contraction, "paired_filter") or not pair_contraction._HAS_TRITON, reason="requires CUDA custom ops")
+                    or not hasattr(pair_contraction, "paired_filter") or not pair_contraction._has_native(),
+                    reason="requires native CUDA custom ops")
 @pytest.mark.parametrize("channels,edges", [(3, 0), (3, 1), (5, 15), (5, 16), (3, 257), (5, 4097)])
 def test_paired_filters_project_and_differentiate_independent_coefficients(channels, edges):
     rng = torch.Generator().manual_seed(53)

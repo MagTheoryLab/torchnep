@@ -1475,12 +1475,41 @@ def train_nep_sharded(
 
     train_t0 = time.time()
 
-    # GPU-side non-finite-gradient guard when the fused optimizer supports
-    # the AMP found_inf hook — see train_nep.
-    async_guard = (not config["joint_rank4"] and dev.type == "cuda"
-                   and optimizer.param_groups[0].get("fused", False)
-                   and getattr(optimizer, "_step_supports_amp_scaling",
-                               False))
+    from . import spin_ops
+    fused_opt = (
+        None if config["joint_rank4"]
+        else spin_ops.FusedClipAMSGrad.maybe_create(optimizer, max_grad_norm)
+    )
+    # GPU-side non-finite-gradient guard (FP32 and FP64 via fused_opt, or
+    # PyTorch fused Adam AMP found_inf hook).
+    async_guard = (
+        fused_opt is not None
+        or (not config["joint_rank4"] and dev.type == "cuda"
+            and optimizer.param_groups[0].get("fused", False)
+            and getattr(optimizer, "_step_supports_amp_scaling", False))
+    )
+    capture_updates = (
+        compile_on and raw_model.spin_mode and fused_opt is not None
+        and not use_autograd_forces and torch.version.hip is None
+        and not raw_model.spin_has_typewise_cutoff
+        and dist.get_backend() == "nccl"
+        and n_local >= 32 * min(batch_size, eval_batch_size)
+    )
+    eval_graph_eligible = (
+        compile_on and raw_model.spin_mode and not use_autograd_forces
+        and dev.type == "cuda" and torch.version.hip is None
+        and not raw_model.spin_has_typewise_cutoff
+    )
+    update_stream = (
+        torch.cuda.Stream(device=dev)
+        if (capture_updates or eval_graph_eligible) else None
+    )
+    acc = torch.zeros(2 if raw_model.spin_mode else 9, dtype=torch.float64, device=dev)
+    static_metrics = torch.zeros_like(acc)
+    max_gn_t = torch.zeros((), dtype=dtype, device=dev)
+    n_bad_t = torch.zeros((), dtype=dtype, device=dev)
+    cached_ddp_graph = None
+    cached_ddp_key = None
 
     try:
         for epoch in range(start_epoch, num_epochs + 1):
@@ -1496,11 +1525,10 @@ def train_nep_sharded(
             g.manual_seed(run_seed + epoch * world_size + rank)
             perm = torch.randperm(n_local, generator=g).tolist()
 
-            # Reduce the batch statistics once per epoch. Spin uses the two
-            # offset-fit sums here and computes its errors with frozen weights.
-            acc = torch.zeros(2 if raw_model.spin_mode else 9, dtype=torch.float64, device=dev)
-            max_gn_t = torch.zeros((), dtype=dtype, device=dev)
-            n_bad_t = torch.zeros((), dtype=dtype, device=dev)
+            # Fixed device accumulators (reused across epochs for CUDA Graphs).
+            acc.zero_()
+            max_gn_t.zero_()
+            n_bad_t.zero_()
 
             in_stage2 = stage2 and epoch >= start_stage2
             if in_stage2:
@@ -1604,88 +1632,174 @@ def train_nep_sharded(
             global_counts = torch.as_tensor(counts, device=dev)
             dist.all_reduce(global_counts)
             global_counts = global_counts.clamp_min_(1).to(dtype)
-            for batch_index, batch in enumerate(
-                    iter_collated(data_store, batch_indices)):
 
-                # Go through DDP wrapper (not raw_model.compute_*) so the
-                # reducer arms backward all-reduce for this step.
-                result = model(batch, use_autograd_forces,
-                               has_forces, has_virial,
-                               has_mforces, has_tau, train_backend)
+            do_swa = in_stage2 and swa_model is not None and epoch >= swa_start
+            for store in (data_store, valid_store):
+                if store is not None and eval_graph_eligible:
+                    store.eval_graph_stream = update_stream
+                    store._retain_frozen_inputs = (
+                        epoch < num_epochs and update_stream is not None
+                        and not getattr(store, "_gpu_resident", False)
+                    )
 
-                cg = global_counts[batch_index]
-                loss, metrics = batch_objective(
-                    batch, result, raw_model.spin_mode, raw_model.spin_dof_type_active,
-                    (cur_pref_e, cur_pref_f, cur_pref_v, cur_pref_m, cur_pref_tau),
-                    has_forces, has_virial, has_mforces, has_tau, cg, world_size)
-
-                joint_response = []
-                if response_batches:
-                    for response_idx, response_weight in response_batches[
-                            batch_index]:
-                        response_batch = response_store.collate(response_idx)
-                        # Use raw_model for the replicated branch. The ordinary
-                        # DDP forward already armed the reducer, whose hooks
-                        # all-reduce the summed ordinary+response gradient.
-                        curve_loss = response_from_store(
-                            raw_model, response_batch, response_store,
-                            train_backend).square().sum()
-                        joint_response.append((response_batch, response_store,
-                                               response_loss_weight * response_weight))
-                        loss = loss + (
-                            response_loss_weight * response_weight
-                            * curve_loss
-                        )
-
-                optimizer.zero_grad(set_to_none=True)
-                loss.backward()
-
-                # Clip the complete, DDP-reduced parameter gradient.
-                if max_grad_norm > 0:
-                    gn_t = torch.nn.utils.clip_grad_norm_(
-                        model.parameters(), max_grad_norm)
+            ddp_graph = None
+            ddp_key = (
+                cur_pref_e, cur_pref_f, cur_pref_v, cur_pref_m, cur_pref_tau,
+                has_forces, has_virial, has_mforces, has_tau,
+            )
+            if capture_updates and not response_batches:
+                if (cached_ddp_graph is not None
+                        and cached_ddp_key == ddp_key
+                        and cached_ddp_graph.fits(data_store, batch_indices)):
+                    ddp_graph = cached_ddp_graph
                 else:
-                    gn_t = torch.sqrt(sum(
-                        p.grad.norm() ** 2 for p in raw_model.parameters()
-                        if p.grad is not None))
+                    from .cuda_step_graph import SpinStepGraph
+                    ddp_graph = SpinStepGraph.for_epoch(
+                        data_store, batch_indices, raw_model.spin_cutoff[0],
+                        headroom=0.05, allow_partial=True)
+                    if ddp_graph is not None:
+                        ddp_graph.configure_radial(raw_model, train_backend, has_forces or has_virial)
+                        cached_ddp_graph = ddp_graph
+                        cached_ddp_key = ddp_key
+                # All ranks must agree on graph vs non-graph so collectives stay aligned.
+                can_graph_t = torch.tensor([1 if ddp_graph is not None else 0],
+                                           dtype=torch.int32, device=dev)
+                dist.all_reduce(can_graph_t, op=dist.ReduceOp.MIN)
+                if int(can_graph_t.item()) == 0:
+                    ddp_graph = None
 
-                if async_guard:
-                    # GPU-side non-finite skip via the fused-Adam AMP hook —
-                    # see train_nep. NOTE: with the sync guard each rank
-                    # could in principle skip independently (a latent
-                    # lock-step hazard); the async flag keeps every rank
-                    # stepping, so collectives always stay aligned.
-                    bad = (~torch.isfinite(gn_t)).to(dtype)
-                    optimizer.found_inf = bad
-                    optimizer.step()
-                    n_bad_t += bad
-                    ok_f = (1.0 - bad).to(torch.float64)
-                else:
-                    if config["joint_rank4"]:
-                        # Every rank must enter (or skip) the sketch collectives.
+            if fused_opt is not None:
+                fused_opt.prepare_epoch(allocate_grads=(ddp_graph is not None))
+
+            if ddp_graph is not None:
+                def _ddp_fwd_bwd(batch, cg):
+                    batch["need_mforce"] = has_mforces
+                    batch["need_tau"] = has_tau
+                    result = _shim._compute_cached(
+                        batch, need_forces=has_forces, need_virial=has_virial,
+                        backend=train_backend, include_baseline=False)
+                    loss, metrics = batch_objective(
+                        batch, result, raw_model.spin_mode, raw_model.spin_dof_type_active,
+                        (cur_pref_e, cur_pref_f, cur_pref_v, cur_pref_m, cur_pref_tau),
+                        has_forces, has_virial, has_mforces, has_tau, cg, world_size)
+                    fused_opt.zero_grads()
+                    loss.backward()
+                    del loss, result
+                    fused_opt.pack_grads()
+                    static_metrics.copy_(metrics)
+
+                def _ddp_allreduce():
+                    dist.all_reduce(fused_opt.flat_grad, op=dist.ReduceOp.AVG)
+
+                def _ddp_opt():
+                    fused_opt.step(n_bad_t, max_gn_t, use_flat_grad=True,
+                                   acc_t=acc, metrics_t=static_metrics)
+
+                with ddp_graph.stream_scope(update_stream):
+                    if getattr(data_store, "_gpu_resident", False):
+                        for batch_index, idx in enumerate(batch_indices):
+                            ddp_graph.run_ddp(
+                                idx, global_counts[batch_index],
+                                _ddp_fwd_bwd, _ddp_allreduce, _ddp_opt,
+                                from_gpu_indices=True)
+                            if do_swa:
+                                swa_model.update_parameters(raw_model)
+                    else:
+                        for batch_index, staged in enumerate(
+                                iter_collated(data_store, batch_indices, layout=ddp_graph)):
+                            ddp_graph.run_ddp(
+                                staged, global_counts[batch_index],
+                                _ddp_fwd_bwd, _ddp_allreduce, _ddp_opt,
+                                from_gpu_indices=False)
+                            if do_swa:
+                                swa_model.update_parameters(raw_model)
+            else:
+                for batch_index, batch in enumerate(
+                        iter_collated(data_store, batch_indices)):
+
+                    # Go through DDP wrapper (not raw_model.compute_*) so the
+                    # reducer arms backward all-reduce for this step.
+                    result = model(batch, use_autograd_forces,
+                                   has_forces, has_virial,
+                                   has_mforces, has_tau, train_backend)
+
+                    cg = global_counts[batch_index]
+                    loss, metrics = batch_objective(
+                        batch, result, raw_model.spin_mode, raw_model.spin_dof_type_active,
+                        (cur_pref_e, cur_pref_f, cur_pref_v, cur_pref_m, cur_pref_tau),
+                        has_forces, has_virial, has_mforces, has_tau, cg, world_size)
+
+                    joint_response = []
+                    if response_batches:
+                        for response_idx, response_weight in response_batches[
+                                batch_index]:
+                            response_batch = response_store.collate(response_idx)
+                            # Use raw_model for the replicated branch. The ordinary
+                            # DDP forward already armed the reducer, whose hooks
+                            # all-reduce the summed ordinary+response gradient.
+                            curve_loss = response_from_store(
+                                raw_model, response_batch, response_store,
+                                train_backend).square().sum()
+                            joint_response.append((response_batch, response_store,
+                                                   response_loss_weight * response_weight))
+                            loss = loss + (
+                                response_loss_weight * response_weight
+                                * curve_loss
+                            )
+
+                    optimizer.zero_grad(set_to_none=True)
+                    loss.backward()
+
+                    if fused_opt is not None:
+                        static_metrics.copy_(metrics)
+                        fused_opt.step(n_bad_t, max_gn_t, use_flat_grad=False,
+                                       acc_t=acc, metrics_t=static_metrics)
+                        if do_swa:
+                            swa_model.update_parameters(raw_model)
+                        continue
+
+                    # Clip the complete, DDP-reduced parameter gradient.
+                    if max_grad_norm > 0:
+                        gn_t = torch.nn.utils.clip_grad_norm_(
+                            model.parameters(), max_grad_norm)
+                    else:
+                        gn_t = torch.sqrt(sum(
+                            p.grad.norm() ** 2 for p in raw_model.parameters()
+                            if p.grad is not None))
+
+                    if async_guard:
                         bad = (~torch.isfinite(gn_t)).to(dtype)
-                        dist.all_reduce(bad, op=dist.ReduceOp.MAX)
-                        if bool(bad):
+                        optimizer.found_inf = bad
+                        optimizer.step()
+                        n_bad_t += bad
+                        ok_f = (1.0 - bad).to(torch.float64)
+                    else:
+                        if config["joint_rank4"]:
+                            bad = (~torch.isfinite(gn_t)).to(dtype)
+                            dist.all_reduce(bad, op=dist.ReduceOp.MAX)
+                            if bool(bad):
+                                optimizer.zero_grad(set_to_none=True)
+                                continue
+                        gn = float(gn_t)
+                        if not np.isfinite(gn):
                             optimizer.zero_grad(set_to_none=True)
                             continue
-                    gn = float(gn_t)
-                    if not np.isfinite(gn):
-                        optimizer.zero_grad(set_to_none=True)
-                        continue
-                    optimizer_step(
-                        optimizer, raw_model, batch,
-                        (cur_pref_e, cur_pref_f, cur_pref_v, cur_pref_m, cur_pref_tau),
-                        train_backend, schedule_state, cg,
-                        **({"responses": joint_response} if joint_response else {}))
-                    ok_f = 1.0
+                        optimizer_step(
+                            optimizer, raw_model, batch,
+                            (cur_pref_e, cur_pref_f, cur_pref_v, cur_pref_m, cur_pref_tau),
+                            train_backend, schedule_state, cg,
+                            **({"responses": joint_response} if joint_response else {}))
+                        ok_f = 1.0
 
-                if (in_stage2 and swa_model is not None
-                        and epoch >= swa_start):
-                    swa_model.update_parameters(raw_model)
+                    if do_swa:
+                        swa_model.update_parameters(raw_model)
 
-                acc += ok_f * metrics
-                max_gn_t = torch.maximum(
-                    max_gn_t, torch.nan_to_num(gn_t, 0.0, 0.0, 0.0))
+                    acc += ok_f * metrics
+                    max_gn_t = torch.maximum(
+                        max_gn_t, torch.nan_to_num(gn_t, 0.0, 0.0, 0.0))
+
+            if fused_opt is not None:
+                fused_opt.sync_step_to_state()
 
             # One epoch-level all-reduce + fetch of the device accumulators
             # (the only metric sync of the epoch).

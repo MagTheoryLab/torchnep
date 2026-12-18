@@ -20,7 +20,7 @@ from typing import List, Literal, Optional, Tuple
 
 from .constants import (PI, K_C_SP, ZBL_PARA, Z_COEFFICIENT, MAX_L3B,
                         Q123_TERMS, Q233_TERMS, Q134_TERMS)
-from .oc_cuda_struct_center import structural_center_sector
+from .oc_cuda_struct_center import structural_center_sector, structural_center_vjp
 from . import pair_contraction
 
 
@@ -794,21 +794,14 @@ def _gather_c_onehot(basis, pair_i, pair_j, atom_types, c):
     Returns gn : (P, N_out).
     """
     T = c.shape[0]
-    # The one-hot matmul exists ONLY for the backward (atomic-free grad_c).
-    # Without grad — prediction, q_scaler, frozen-weight eval — the plain
-    # gather is bit-identical, launches less work, and avoids the (P, T²)
-    # one-hot matrix, which at prediction batch sizes reaches GiB already
-    # at 16 types. Same for CUDA above 32 types even with grad (the c
-    # tensor is large enough there that backward atomic contention is
-    # negligible — V100 benchmark in the docstring).
+    pt = atom_types[pair_i] * T + atom_types[pair_j]            # (P,)
+    if pair_contraction.supported(basis, c):
+        return pair_contraction.pair_filter(basis, pt, c)
     need_grad = torch.is_grad_enabled() and (c.requires_grad
                                              or basis.requires_grad)
     if not need_grad or (T > 32 and torch.version.hip is None):
         return (c[atom_types[pair_i], atom_types[pair_j]]
                 * basis.unsqueeze(1)).sum(-1)                   # (P, N_out)
-    pt = atom_types[pair_i] * T + atom_types[pair_j]            # (P,)
-    if pair_contraction.supported(basis, c):
-        return pair_contraction.PairContraction.apply(basis, pt, c)
     w = torch.nn.functional.one_hot(pt, T * T).to(basis.dtype)  # (P, T*T)
     c_p = (w @ c.reshape(T * T, -1)).view(-1, c.shape[2], c.shape[3])
     return (c_p * basis.unsqueeze(1)).sum(-1)                   # (P, N_out)
@@ -839,6 +832,7 @@ def compute_descriptors_cached(
     return_intermediates: bool = False,
     backend: str = "loop",
     has_q_123: int = 0, has_q_233: int = 0, has_q_134: int = 0, gn_rad=None, gn_ang=None,
+    ordered_centers: bool = False,
 ):
     r"""Compute descriptors using precomputed basis functions.
 
@@ -906,65 +900,84 @@ def compute_descriptors_cached(
         if gn_ang is None:
             gn_ang = _type_fn(fk_ang, pi_ang, pj_ang, atom_types, c3)
 
-        gn_blm = gn_ang.unsqueeze(-1) * blm.unsqueeze(1)
-        s = torch.zeros(N, n_ap1, num_lm, dtype=dtype, device=device)
-        s.scatter_add_(0, pi_ang.unsqueeze(-1).unsqueeze(-1).expand_as(gn_blm),
-                       gn_blm)
+        from . import structural_angular
+        if structural_angular.angular_moments_supported(pi_ang, gn_ang, blm, N):
+            s = structural_angular.angular_moments(
+                pi_ang, gn_ang, blm, N, ordered=ordered_centers)
+        else:
+            gn_blm = gn_ang.unsqueeze(-1) * blm.unsqueeze(1)
+            s = torch.zeros(N, n_ap1, num_lm, dtype=dtype, device=device)
+            s.scatter_add_(0, pi_ang.unsqueeze(-1).unsqueeze(-1).expand_as(gn_blm),
+                           gn_blm)
 
         if return_intermediates:
             s_out = s
             gn_ang_out = gn_ang
 
-        q_3b_list = []
-        for li in range(l_max_3b):
-            L = li + 1
-            nt = 2 * L + 1
-            st = L * L - 1
-            c = c3b_coeffs[st:st + nt]
-            sb2 = s[:, :, st:st + nt] ** 2
-            ql = c[0] * sb2[:, :, 0]
-            if nt > 1:
-                ql = ql + 2.0 * (c[1:] * sb2[:, :, 1:]).sum(-1)
-            q_3b_list.append(ql)
-        q_3b = torch.stack(q_3b_list, dim=-1).transpose(1, 2).reshape(N, -1)
-        parts.append(q_3b)
+        fused_center = structural_center_sector(
+            s, c3b_coeffs, c4b_coeffs, c5b_coeffs, c4b2_coeffs,
+            n_max_angular=n_max_angular,
+            l_max_3b=l_max_3b,
+            has_q_222=has_q_222,
+            has_q_1111=has_q_1111,
+            has_q_112=has_q_112,
+            has_q_123=has_q_123,
+            has_q_233=has_q_233,
+            has_q_134=has_q_134,
+        )
+        if fused_center is not None:
+            parts.append(fused_center)
+        else:
+            q_3b_list = []
+            for li in range(l_max_3b):
+                L = li + 1
+                nt = 2 * L + 1
+                st = L * L - 1
+                c = c3b_coeffs[st:st + nt]
+                sb2 = s[:, :, st:st + nt] ** 2
+                ql = c[0] * sb2[:, :, 0]
+                if nt > 1:
+                    ql = ql + 2.0 * (c[1:] * sb2[:, :, 1:]).sum(-1)
+                q_3b_list.append(ql)
+            q_3b = torch.stack(q_3b_list, dim=-1).transpose(1, 2).reshape(N, -1)
+            parts.append(q_3b)
 
-        if has_q_222 or has_q_112:
-            s20, s21r, s21i = s[:, :, 3], s[:, :, 4], s[:, :, 5]
-            s22r, s22i = s[:, :, 6], s[:, :, 7]
-        if has_q_1111 or has_q_112:
-            s10, s11r, s11i = s[:, :, 0], s[:, :, 1], s[:, :, 2]
+            if has_q_222 or has_q_112:
+                s20, s21r, s21i = s[:, :, 3], s[:, :, 4], s[:, :, 5]
+                s22r, s22i = s[:, :, 6], s[:, :, 7]
+            if has_q_1111 or has_q_112:
+                s10, s11r, s11i = s[:, :, 0], s[:, :, 1], s[:, :, 2]
 
-        if has_q_222:
-            cb = c4b_coeffs
-            q4 = (cb[0]*s20**3 + cb[1]*s20*(s21r**2 + s21i**2)
-                  + cb[2]*s20*(s22r**2 + s22i**2)
-                  + cb[3]*s22r*(s21i**2 - s21r**2)
-                  + cb[4]*s21r*s21i*s22i)
-            parts.append(q4)
+            if has_q_222:
+                cb = c4b_coeffs
+                q4 = (cb[0]*s20**3 + cb[1]*s20*(s21r**2 + s21i**2)
+                      + cb[2]*s20*(s22r**2 + s22i**2)
+                      + cb[3]*s22r*(s21i**2 - s21r**2)
+                      + cb[4]*s21r*s21i*s22i)
+                parts.append(q4)
 
-        if has_q_1111:
-            cb = c5b_coeffs
-            s0sq = s10 ** 2
-            s1sq = s11r ** 2 + s11i ** 2
-            q5 = cb[0]*s0sq**2 + cb[1]*s0sq*s1sq + cb[2]*s1sq**2
-            parts.append(q5)
+            if has_q_1111:
+                cb = c5b_coeffs
+                s0sq = s10 ** 2
+                s1sq = s11r ** 2 + s11i ** 2
+                q5 = cb[0]*s0sq**2 + cb[1]*s0sq*s1sq + cb[2]*s1sq**2
+                parts.append(q5)
 
-        if has_q_112:
-            cb = c4b2_coeffs
-            q112 = (cb[0]*s10*s10*s20
-                    + cb[1]*s10*(s11r*s21r + s11i*s21i)
-                    + cb[2]*s20*(s11r*s11r + s11i*s11i)
-                    + cb[3]*s22r*(s11r*s11r - s11i*s11i)
-                    + cb[4]*s11r*s11i*s22i)
-            parts.append(q112)
+            if has_q_112:
+                cb = c4b2_coeffs
+                q112 = (cb[0]*s10*s10*s20
+                        + cb[1]*s10*(s11r*s21r + s11i*s21i)
+                        + cb[2]*s20*(s11r*s11r + s11i*s11i)
+                        + cb[3]*s22r*(s11r*s11r - s11i*s11i)
+                        + cb[4]*s11r*s11i*s22i)
+                parts.append(q112)
 
-        if has_q_123:
-            parts.append(_eval_extra(s, Q123_TERMS))
-        if has_q_233:
-            parts.append(_eval_extra(s, Q233_TERMS))
-        if has_q_134:
-            parts.append(_eval_extra(s, Q134_TERMS))
+            if has_q_123:
+                parts.append(_eval_extra(s, Q123_TERMS))
+            if has_q_233:
+                parts.append(_eval_extra(s, Q233_TERMS))
+            if has_q_134:
+                parts.append(_eval_extra(s, Q134_TERMS))
 
     q = torch.cat(parts, dim=-1)
     # DDP gradient pin: when a batch has no pairs (all-monomer bucket under
@@ -1074,6 +1087,18 @@ def _angular_weight(Fp, s, dim_r, n_ap1, l_max_3b,
     adding one (n_ap1) descriptor block after q_112.
     """
     N = s.shape[0]
+    n_blocks = (l_max_3b + int(bool(has_q_222)) + int(bool(has_q_1111))
+                + int(bool(has_q_112)) + int(bool(has_q_123))
+                + int(bool(has_q_233)) + int(bool(has_q_134)))
+    fused_weight = structural_center_vjp(
+        Fp[:, dim_r:dim_r + n_blocks * n_ap1], s,
+        c3b_coeffs, c4b_coeffs, c5b_coeffs, c4b2_coeffs,
+        n_max_angular=n_ap1 - 1, l_max_3b=l_max_3b,
+        has_q_222=has_q_222, has_q_1111=has_q_1111, has_q_112=has_q_112,
+        has_q_123=has_q_123, has_q_233=has_q_233, has_q_134=has_q_134,
+    )
+    if fused_weight is not None:
+        return fused_weight
     weight = torch.zeros_like(s)  # (N, n_ap1, num_lm)
 
     # --- 3-body: q3b = sum_l c[m=0]*s[l,m=0]**2 + 2*sum_{m>0} c[m]*s[l,m]**2
@@ -1230,9 +1255,6 @@ def compute_analytical_forces(
     (-> NN weights) and c2/c3 carry gradient information.
     """
     _, _type_fn = _select_contraction_funcs(backend)
-
-    forces = torch.zeros(N, 3, dtype=dtype, device=device)
-    virial = torch.zeros(N, 9, dtype=dtype, device=device) if compute_virial else None
     dim_r = n_max_radial + 1
 
     # Detach all geometry — these are precomputed from fixed atom positions
@@ -1259,13 +1281,8 @@ def compute_analytical_forces(
     if g_extra_rad is not None:
         f12_rad = f12_rad + g_extra_rad
 
-    forces.scatter_add_(0, _exp(pi_rad, f12_rad), f12_rad)
-    forces.scatter_add_(0, _exp(pj_rad, f12_rad), -f12_rad)
-    if compute_virial:
-        v9 = -(rij_rad.unsqueeze(-1) * f12_rad.unsqueeze(-2)).reshape(-1, 9)
-        virial.scatter_add_(0, pj_rad.unsqueeze(-1).expand_as(v9), v9)
-
     # ---- Angular force ----
+    f12_ang = None
     if l_max_3b > 0 and pi_ang.shape[0] > 0 and s is not None:
         n_ap1 = n_max_angular + 1
 
@@ -1310,18 +1327,36 @@ def compute_analytical_forces(
             f12_ang = f12_gnp + term1 - t2_sc.unsqueeze(-1) * hat
         if g_extra_ang is not None:
             f12_ang = f12_ang + g_extra_ang
+    elif g_extra_ang is not None and pi_ang.shape[0] > 0:
+        f12_ang = g_extra_ang
 
+    from . import spin_ops
+    if spin_ops.force_virial_scatter_supported(f12_rad, rij_rad):
+        if f12_ang is None:
+            empty_i = pi_rad[:0]
+            empty_r = rij_rad[:0]
+            return spin_ops.force_virial_scatter(
+                pi_rad, pj_rad, rij_rad, f12_rad,
+                empty_i, empty_i, empty_r, empty_r,
+                N, compute_virial)
+        return spin_ops.force_virial_scatter(
+            pi_rad, pj_rad, rij_rad, f12_rad,
+            pi_ang, pj_ang, rij_ang, f12_ang,
+            N, compute_virial)
+
+    forces = torch.zeros(N, 3, dtype=dtype, device=device)
+    virial = torch.zeros(N, 9, dtype=dtype, device=device) if compute_virial else None
+    forces.scatter_add_(0, _exp(pi_rad, f12_rad), f12_rad)
+    forces.scatter_add_(0, _exp(pj_rad, f12_rad), -f12_rad)
+    if compute_virial:
+        v9 = -(rij_rad.unsqueeze(-1) * f12_rad.unsqueeze(-2)).reshape(-1, 9)
+        virial.scatter_add_(0, pj_rad.unsqueeze(-1).expand_as(v9), v9)
+
+    if f12_ang is not None:
         forces.scatter_add_(0, _exp(pi_ang, f12_ang), f12_ang)
         forces.scatter_add_(0, _exp(pj_ang, f12_ang), -f12_ang)
         if compute_virial:
             v9_a = -(rij_ang.unsqueeze(-1) * f12_ang.unsqueeze(-2)).reshape(-1, 9)
-            virial.scatter_add_(0, pj_ang.unsqueeze(-1).expand_as(v9_a), v9_a)
-    elif g_extra_ang is not None and pi_ang.shape[0] > 0:
-        forces.scatter_add_(0, _exp(pi_ang, g_extra_ang), g_extra_ang)
-        forces.scatter_add_(0, _exp(pj_ang, g_extra_ang), -g_extra_ang)
-        if compute_virial:
-            v9_a = -(rij_ang.unsqueeze(-1)
-                     * g_extra_ang.unsqueeze(-2)).reshape(-1, 9)
             virial.scatter_add_(0, pj_ang.unsqueeze(-1).expand_as(v9_a), v9_a)
 
     return forces, virial

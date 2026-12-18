@@ -17,7 +17,7 @@ setup(
     name="torchnep-oc-cuda-training-sectors",
     ext_modules=[
         CUDAExtension(
-            name="torchnep_oc_struct_center_v1",
+            name="torchnep_oc_struct_center",
             sources=[str(HERE / "oc_struct_center.cu")],
             extra_compile_args={"cxx": ["-O3"], "nvcc": ["-O3", "-lineinfo"]},
         ),
