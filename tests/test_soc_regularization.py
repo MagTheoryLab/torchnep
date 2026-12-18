@@ -439,7 +439,7 @@ def test_soc_qscaler_cap_prevents_amplification_and_matches_ddp(tmp_path):
         "from torchnep import train_nep_sharded\n"
         "train_nep_sharded(\n"
         "    sys.argv[1], sys.argv[2], output_dir=sys.argv[3],\n"
-        "    precision='float64', restart=False, prediction_interval=1000,\n"
+        "    precision='float64', use_compile=False, restart=False, prediction_interval=1000,\n"
         "    checkpoint_interval=1000, run_seed=11,\n"
         ")\n"
     )
@@ -449,6 +449,8 @@ def test_soc_qscaler_cap_prevents_amplification_and_matches_ddp(tmp_path):
     )
     env["OMP_NUM_THREADS"] = "1"
     env["TORCHNEP_STREAM_THRESHOLD"] = str(2**40)
+    if os.environ.get("TORCH_EXTENSIONS_DIR"):
+        env["TORCH_EXTENSIONS_DIR"] = os.environ["TORCH_EXTENSIONS_DIR"]
     completed = subprocess.run(
         [
             sys.executable,
@@ -635,65 +637,64 @@ def test_weight_decay_soc_single_group_and_nan_guard(tmp_path):
 def test_fused_clip_amsgrad_cuda_extra_wd_parity():
     if not torch.cuda.is_available() or spin_ops._extension() is None:
         pytest.skip("CUDA + compiled extension required for FusedClipAMSGrad execution test")
-    torch.manual_seed(29)
-    p = NEPModel(
-        {
-            "num_types": 1,
-            "type_names": ["Fe"],
-            "cutoff_radial": 4.2,
-            "cutoff_angular": 3.8,
-            "n_max_radial": 2,
-            "n_max_angular": 2,
-            "basis_size_radial": 6,
-            "basis_size_angular": 6,
-            "l_max_3b": 2,
-            "l_max_4b": 2,
-            "l_max_5b": 1,
-            "neuron": 8,
-            "spin_mode": 1,
-            "spin_cutoff": [4.0],
-            "spin_n_max": 2,
-            "spin_basis_size": 6,
-            "spin_l_max": 2,
-            "spin_order": 2,
-            "spin_soc": 1,
-            "spin_type": ["Fe"],
-        }
-    )
-    ref = p.cuda().to(torch.float64)
     import copy
 
-    fused_m = copy.deepcopy(ref)
+    cfg_dict = {
+        "model": "nep_spin",
+        "num_types": 1,
+        "type_names": ["Fe"],
+        "cutoff_radial": 4.2,
+        "cutoff_angular": 3.8,
+        "n_max_radial": 2,
+        "n_max_angular": 2,
+        "basis_size_radial": 6,
+        "basis_size_angular": 6,
+        "l_max": [2, 2, 0],
+        "neuron": 8,
+        "spin_cutoff": [4.0],
+        "spin_n_max": 2,
+        "spin_basis_size": 6,
+        "spin_l_max": 2,
+        "spin_order": 2,
+        "spin_soc": 1,
+        "spin_type": ["Fe"],
+    }
     lr, wd, wd_soc = 1e-2, 1e-4, 0.2
-    ref_named = [(n, param) for n, param in ref.named_parameters() if n != "b1" and param.requires_grad]
-    fus_named = [(n, param) for n, param in fused_m.named_parameters() if n != "b1" and param.requires_grad]
-    opt_ref = _make_optimizer(ref_named, lr, wd, force_adamw=True)
-    opt_fus = _make_optimizer(fus_named, lr, wd, force_adamw=True)
-    extra_ref = list(ref.soc_extra_weight_decay_map(wd, wd_soc).items())
-    extra_fus = fused_m.soc_extra_weight_decay_map(wd, wd_soc)
-    fused = spin_ops.FusedClipAMSGrad.maybe_create(opt_fus, 5.0, extra_wd_map=extra_fus)
-    assert fused is not None
-    fused.prepare_epoch()
-    n_bad = torch.zeros((), dtype=torch.float64, device="cuda")
-    max_gn = torch.zeros((), dtype=torch.float64, device="cuda")
+    for dtype, rtol, atol in ((torch.float64, 1e-12, 1e-12), (torch.float32, 1e-5, 1e-6)):
+        torch.manual_seed(29)
+        ref = NEPModel(dict(cfg_dict)).cuda().to(dtype)
+        fused_m = copy.deepcopy(ref)
+        ref_named = [(n, param) for n, param in ref.named_parameters() if n != "b1" and param.requires_grad]
+        fus_named = [(n, param) for n, param in fused_m.named_parameters() if n != "b1" and param.requires_grad]
+        opt_ref = _make_optimizer(ref_named, lr, wd, force_adamw=True)
+        opt_fus = _make_optimizer(fus_named, lr, wd, force_adamw=True)
+        assert len(opt_fus.param_groups) == 1
+        extra_ref = list(ref.soc_extra_weight_decay_map(wd, wd_soc).items())
+        extra_fus = fused_m.soc_extra_weight_decay_map(wd, wd_soc)
+        fused = spin_ops.FusedClipAMSGrad.maybe_create(opt_fus, 5.0, extra_wd_map=extra_fus)
+        assert fused is not None
+        fused.prepare_epoch()
+        n_bad = torch.zeros((), dtype=dtype, device="cuda")
+        max_gn = torch.zeros((), dtype=dtype, device="cuda")
 
-    for step_idx in range(3):
-        opt_ref.zero_grad(set_to_none=True)
-        opt_fus.zero_grad(set_to_none=True)
+        for step_idx in range(3):
+            opt_ref.zero_grad(set_to_none=True)
+            opt_fus.zero_grad(set_to_none=True)
+            for (_, pr), (_, pf) in zip(ref_named, fus_named):
+                g = torch.randn_like(pr)
+                if step_idx == 2:
+                    g.fill_(float("nan"))
+                pr.grad = g.clone()
+                pf.grad = g.clone()
+            gn_r = torch.nn.utils.clip_grad_norm_([pr for _, pr in ref_named], 5.0)
+            if torch.isfinite(gn_r):
+                _apply_extra_decoupled_wd(extra_ref, lr, wd)
+                opt_ref.step()
+            fused.step(n_bad, max_gn)
+        torch.cuda.synchronize()
+        assert float(n_bad.item()) == 1.0
         for (_, pr), (_, pf) in zip(ref_named, fus_named):
-            g = torch.randn_like(pr)
-            if step_idx == 2:
-                g.fill_(float("nan"))
-            pr.grad = g.clone()
-            pf.grad = g.clone()
-        gn_r = torch.nn.utils.clip_grad_norm_([pr for _, pr in ref_named], 5.0)
-        if torch.isfinite(gn_r):
-            _apply_extra_decoupled_wd(extra_ref, lr, wd)
-            opt_ref.step()
-        fused.step(n_bad, max_gn)
-    torch.cuda.synchronize()
-    for (_, pr), (_, pf) in zip(ref_named, fus_named):
-        torch.testing.assert_close(pf, pr, rtol=1e-12, atol=1e-12)
+            torch.testing.assert_close(pf, pr, rtol=rtol, atol=atol)
 
 
 def test_suppresses_spurious_soc_on_noisy_isotropic_cubic(tmp_path):
@@ -849,7 +850,7 @@ def test_suppresses_spurious_soc_on_noisy_isotropic_cubic(tmp_path):
         "from torchnep import train_nep_sharded\n"
         "train_nep_sharded(\n"
         "    sys.argv[1], sys.argv[2], output_dir=sys.argv[3],\n"
-        "    precision='float64', restart=False, prediction_interval=1000,\n"
+        "    precision='float64', use_compile=False, restart=False, prediction_interval=1000,\n"
         "    checkpoint_interval=1000, run_seed=42,\n"
         ")\n"
     )
@@ -859,6 +860,8 @@ def test_suppresses_spurious_soc_on_noisy_isotropic_cubic(tmp_path):
     )
     env["OMP_NUM_THREADS"] = "1"
     env["TORCHNEP_STREAM_THRESHOLD"] = str(2**40)
+    if os.environ.get("TORCH_EXTENSIONS_DIR"):
+        env["TORCH_EXTENSIONS_DIR"] = os.environ["TORCH_EXTENSIONS_DIR"]
     completed = subprocess.run(
         [
             sys.executable,
