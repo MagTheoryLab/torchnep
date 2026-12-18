@@ -99,7 +99,7 @@ __global__ void grad_norm_finalize_kernel(
     double* __restrict__ acc_t,        // [acc_len] or nullptr
     const double* __restrict__ metrics_t,  // [acc_len] or nullptr
     int acc_len,
-    double* __restrict__ step_buf) {   // [6]: clip, step_size, bc2_sqrt, wd_mul, ok, gn
+    double* __restrict__ step_buf) {   // [7]: clip, step_size, bc2_sqrt, wd_mul, ok, gn, lr
   __shared__ double warp_sums[4];
   double sum = 0.0;
   for (int i = threadIdx.x; i < n_blocks; i += blockDim.x) {
@@ -134,6 +134,7 @@ __global__ void grad_norm_finalize_kernel(
         step_buf[3] = decoupled_wd ? (1.0 - lr * weight_decay) : weight_decay;
         step_buf[4] = 1.0;
         step_buf[5] = gn;
+        step_buf[6] = lr;
         const scalar_t gn_s = scalar_t(gn);
         if (gn_s > max_gn_t[0]) max_gn_t[0] = gn_s;
       } else {
@@ -143,6 +144,7 @@ __global__ void grad_norm_finalize_kernel(
         step_buf[3] = 1.0;
         step_buf[4] = 0.0;
         step_buf[5] = gn;
+        step_buf[6] = 0.0;
         n_bad_t[0] = n_bad_t[0] + scalar_t(1);
       }
     }
@@ -167,7 +169,9 @@ __global__ void fused_amsgrad_update_kernel(
     const scalar_t* __restrict__ flat_grad,
     const double* __restrict__ step_buf,
     int num_params, int64_t total_numel,
-    double beta1, double beta2, double eps, bool decoupled_wd) {
+    double beta1, double beta2, double eps, bool decoupled_wd,
+    const double* __restrict__ extra_wd_flat, bool has_extra_wd,
+    double weight_decay) {
   if (step_buf[4] < 0.5) return;
   const int64_t idx = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
   if (idx >= total_numel) return;
@@ -200,10 +204,19 @@ __global__ void fused_amsgrad_update_kernel(
 
   scalar_t p = pptr[local];
   g = g * clip;
+  const double extra_wd = has_extra_wd ? extra_wd_flat[idx] : 0.0;
   if (decoupled_wd) {
-    p = p * wd_arg;
-  } else if (wd_arg != scalar_t(0)) {
-    g = g + wd_arg * p;
+    const scalar_t wd_mul = (extra_wd != 0.0)
+                                ? scalar_t(1.0 - step_buf[6] * (weight_decay + extra_wd))
+                                : wd_arg;
+    p = p * wd_mul;
+  } else {
+    const scalar_t eff_wd = (extra_wd != 0.0)
+                                ? scalar_t(weight_decay + extra_wd)
+                                : wd_arg;
+    if (eff_wd != scalar_t(0)) {
+      g = g + eff_wd * p;
+    }
   }
   const scalar_t m = b1 * mptr[local] + one_m_b1 * g;
   const scalar_t v = b2 * vptr[local] + one_m_b2 * g * g;
@@ -263,9 +276,24 @@ void fused_clip_amsgrad_step_cuda(
     at::Tensor lr_t, at::Tensor step_t,
     at::Tensor n_bad_t, at::Tensor max_gn_t,
     at::Tensor acc_t, at::Tensor metrics_t,
+    at::Tensor extra_wd_flat,
     int64_t total_numel, double beta1, double beta2, double eps,
     double weight_decay, double max_grad_norm, bool decoupled_wd) {
   if (total_numel <= 0) return;
+  TORCH_CHECK(step_buf.numel() >= 7, "step_buf requires at least 7 entries");
+  TORCH_CHECK(extra_wd_flat.scalar_type() == at::kDouble,
+              "extra_wd_flat must be float64");
+  TORCH_CHECK(extra_wd_flat.is_contiguous(),
+              "extra_wd_flat must be contiguous");
+  TORCH_CHECK(extra_wd_flat.numel() == 0 || extra_wd_flat.numel() == total_numel,
+              "extra_wd_flat length mismatch");
+  const bool has_extra_wd = (extra_wd_flat.numel() == total_numel);
+  if (has_extra_wd) {
+    TORCH_CHECK(extra_wd_flat.device() == param_ptrs.device(),
+                "extra_wd_flat device mismatch");
+  }
+  const double* extra_wd_ptr =
+      has_extra_wd ? extra_wd_flat.data_ptr<double>() : nullptr;
   c10::cuda::CUDAGuard guard(param_ptrs.device());
   const auto stream = at::cuda::getCurrentCUDAStream();
   const int num_params = int(param_ptrs.numel());
@@ -305,14 +333,16 @@ void fused_clip_amsgrad_step_cuda(
           m_ptrs.data_ptr<int64_t>(), v_ptrs.data_ptr<int64_t>(),
           vmax_ptrs.data_ptr<int64_t>(), offsets.data_ptr<int64_t>(),
           flat_grad.data_ptr<scalar_t>(), step_buf.data_ptr<double>(),
-          num_params, total_numel, beta1, beta2, eps, decoupled_wd);
+          num_params, total_numel, beta1, beta2, eps, decoupled_wd,
+          extra_wd_ptr, has_extra_wd, weight_decay);
     } else {
       fused_amsgrad_update_kernel<scalar_t, false><<<blocks, 256, 0, stream>>>(
           param_ptrs.data_ptr<int64_t>(), grad_ptrs.data_ptr<int64_t>(),
           m_ptrs.data_ptr<int64_t>(), v_ptrs.data_ptr<int64_t>(),
           vmax_ptrs.data_ptr<int64_t>(), offsets.data_ptr<int64_t>(),
           nullptr, step_buf.data_ptr<double>(),
-          num_params, total_numel, beta1, beta2, eps, decoupled_wd);
+          num_params, total_numel, beta1, beta2, eps, decoupled_wd,
+          extra_wd_ptr, has_extra_wd, weight_decay);
     }
     C10_CUDA_KERNEL_LAUNCH_CHECK();
   });

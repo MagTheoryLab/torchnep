@@ -17,6 +17,7 @@ Data loading utilities for NEP training and prediction.
 Supports extended XYZ format (as used by GPUMD) and nep.in parameter files.
 """
 
+import os
 import re
 
 import numpy as np
@@ -400,6 +401,11 @@ def parse_nep_in(filename: str) -> Dict:
             key = parts[0].lower()
             if (key == "model" or key.startswith("spin_")) and key in params:
                 raise ValueError(f"duplicate model input: {key}")
+            if key in (
+                "soc_init_scale", "soc_qscaler_cap", "weight_decay_soc",
+                "lambda_soc_rotation", "soc_deadzone_mev", "soc_rotation_file",
+            ) and key in params:
+                raise ValueError(f"duplicate training input: {key}")
 
             if key == "type":
                 params["num_types"] = int(parts[1])
@@ -504,6 +510,45 @@ def parse_nep_in(filename: str) -> Dict:
                 raise ValueError(f"unsupported O/C spin parameter: {key}")
             elif key == "weight_decay":
                 params["weight_decay"] = float(parts[1])
+            elif key == "soc_init_scale":
+                if len(parts) != 2:
+                    raise ValueError("soc_init_scale requires one value")
+                value = float(parts[1])
+                if not np.isfinite(value) or not 0.0 < value <= 1.0:
+                    raise ValueError("soc_init_scale must be finite and in (0, 1]")
+                params["soc_init_scale"] = value
+            elif key == "soc_qscaler_cap":
+                if len(parts) != 2 or parts[1] not in ("0", "1"):
+                    raise ValueError("soc_qscaler_cap requires a single 0 or 1")
+                params["soc_qscaler_cap"] = parts[1] == "1"
+            elif key == "weight_decay_soc":
+                if len(parts) != 2:
+                    raise ValueError("weight_decay_soc requires one value")
+                value = float(parts[1])
+                if not np.isfinite(value) or value < 0.0:
+                    raise ValueError("weight_decay_soc must be finite and non-negative")
+                params["weight_decay_soc"] = value
+            elif key == "lambda_soc_rotation":
+                if len(parts) != 2:
+                    raise ValueError("lambda_soc_rotation requires one value")
+                value = float(parts[1])
+                if not np.isfinite(value) or value < 0.0:
+                    raise ValueError("lambda_soc_rotation must be finite and non-negative")
+                params["lambda_soc_rotation"] = value
+            elif key == "soc_deadzone_mev":
+                if len(parts) != 2:
+                    raise ValueError("soc_deadzone_mev requires one value")
+                value = float(parts[1])
+                if not np.isfinite(value) or value < 0.0:
+                    raise ValueError("soc_deadzone_mev must be finite and non-negative")
+                params["soc_deadzone_mev"] = value
+            elif key == "soc_rotation_file":
+                if len(parts) < 2:
+                    raise ValueError("soc_rotation_file requires a path")
+                raw = line.split(None, 1)[1].strip().strip('"').strip("'")
+                if not raw:
+                    raise ValueError("soc_rotation_file requires a non-empty path")
+                params["soc_rotation_file"] = raw
             elif key == "batch":
                 params["batch_size"] = int(parts[1])
             elif key == "eval_batch":
@@ -607,10 +652,38 @@ def parse_nep_in(filename: str) -> Dict:
                 if not np.isfinite(value) or value < 0:
                     raise ValueError("joint_rank4 requires finite non-negative loss weights")
     params.setdefault("weight_decay", 1e-4)
+    params.setdefault("soc_init_scale", 1.0)
+    params.setdefault("soc_qscaler_cap", False)
+    params.setdefault("weight_decay_soc", 0.0)
+    params.setdefault("lambda_soc_rotation", 0.0)
+    params.setdefault("soc_deadzone_mev", 0.2)
+    params.setdefault("soc_rotation_file", "")
     params.setdefault("stage2", False)
 
     params["_explicit"] = explicit
     params = normalize_spin_config(params)
+    has_soc_option = (
+        params["soc_init_scale"] != 1.0
+        or params["soc_qscaler_cap"]
+        or params["weight_decay_soc"] > 0.0
+        or params["lambda_soc_rotation"] > 0.0
+        or bool(params["soc_rotation_file"])
+        or ("soc_deadzone_mev" in explicit and params["soc_deadzone_mev"] != 0.2)
+    )
+    if has_soc_option and (not params["spin_mode"] or params.get("spin_soc", 0) != 1):
+        raise ValueError("SOC regularization options require model nep_spin with spin_soc 1")
+    if params["lambda_soc_rotation"] > 0.0:
+        raw_path = params["soc_rotation_file"]
+        if not raw_path:
+            raise ValueError("lambda_soc_rotation > 0 requires soc_rotation_file")
+        resolved = raw_path
+        if not os.path.isabs(resolved) and not os.path.isfile(resolved):
+            candidate = os.path.join(os.path.dirname(os.path.abspath(filename)), resolved)
+            if os.path.isfile(candidate):
+                resolved = candidate
+        if not os.path.isfile(resolved):
+            raise ValueError(f"soc_rotation_file does not exist: {raw_path}")
+        params["soc_rotation_file"] = resolved
     # Defaults for optional stage-2 parameters (only used if stage2=1).
     params.setdefault("stage2_lr", 1e-3)
     params.setdefault("stage2_pref_e", 1.0)

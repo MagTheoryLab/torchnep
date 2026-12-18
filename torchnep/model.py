@@ -305,6 +305,8 @@ class NEPModel(nn.Module):
         q_min: torch.Tensor,
         q_max: torch.Tensor,
         q_rms: Optional[torch.Tensor] = None,
+        *,
+        soc_qscaler_cap: bool = False,
     ):
         diff = q_max - q_min
         scaler = torch.clamp(diff, min=1e-10).reciprocal()
@@ -313,6 +315,19 @@ class NEPModel(nn.Module):
                 raise ValueError("nep_spin q_scaler requires one RMS value per channel")
             spin = slice(self.struct_dim, None)
             scaler[spin] = torch.maximum(q_rms[spin], diff[spin]).clamp_min(1).reciprocal()
+            if soc_qscaler_cap and self.spin_soc:
+                desc = self.spin_descriptor
+                iso_idx = desc.iso_norm_col_indices
+                if iso_idx.numel() > 0:
+                    channels = self.spin_n_max + 1
+                    offset = self.struct_dim
+                    iso_scalers = scaler[offset + iso_idx.to(scaler.device)]
+                    cap = iso_scalers.median(dim=0).values
+                    for _, _, _, col, scol in desc.sectors:
+                        for col_start in (col, scol):
+                            if col_start is not None and bool(desc.pure_soc_col_mask[col_start]):
+                                slot = slice(offset + col_start, offset + col_start + channels)
+                                scaler[slot] = torch.minimum(scaler[slot], cap)
         self.q_scaler.copy_(scaler)
 
     @torch.no_grad()
@@ -889,6 +904,96 @@ class NEPModel(nn.Module):
             if need_virial and virial is not None:
                 result["virial"] = virial
         return result
+
+    def soc_extra_weight_decay_map(self, weight_decay: float, weight_decay_soc: float):
+        """Return per-parameter extra decoupled decay tensors for SOC parameters.
+
+        ``weight_decay_soc <= 0`` disables anisotropic SOC decay and returns ``{}``.
+        Otherwise the target SOC decay rate is ``max(weight_decay_soc, weight_decay)``,
+        so each masked SOC slice receives ``extra_wd = max(0, weight_decay_soc - weight_decay)``
+        in addition to the optimizer group's ``weight_decay``.
+        """
+        wd_base = float(weight_decay)
+        wd_soc = float(weight_decay_soc)
+        if wd_soc <= 0.0 or not (self.spin_mode and self.spin_soc):
+            return {}
+        extra_wd = max(0.0, wd_soc - wd_base)
+        if extra_wd <= 0.0:
+            return {}
+        desc = self.spin_descriptor
+        extra_map = {}
+        if bool(desc.soc_path_mask.any()):
+            w_extra = torch.zeros_like(desc.weights, dtype=torch.float64)
+            w_extra[desc.soc_path_mask.to(desc.weights.device)] = extra_wd
+            extra_map[desc.weights] = w_extra
+        if bool(desc.pure_soc_col_mask.any()):
+            row_mask = torch.zeros(self.dim, dtype=torch.bool, device=self.fitting_nets[0].w0.device)
+            row_mask[self.struct_dim:] = desc.pure_soc_col_mask.to(row_mask.device)
+            for net in self.fitting_nets:
+                w0_extra = torch.zeros_like(net.w0, dtype=torch.float64)
+                w0_extra[row_mask] = extra_wd
+                extra_map[net.w0] = w0_extra
+        return extra_map
+
+    def compute_so3_spin_energy_delta(self, batch, rot_matrices, *, backend: str = "loop"):
+        """Return signed ``(E(S @ R.T) - E(S)) / N`` per structure, reusing structural & radial caches."""
+        if not self.spin_mode or self.spin_descriptor is None:
+            raise ValueError("compute_so3_spin_energy_delta requires model nep_spin")
+        batch = dict(batch)
+        self._prepare_spin_basis(batch)
+        basis = batch["spin_basis"]
+        pi, pj = batch["pair_i_spin"], batch["pair_j_spin"]
+        types, spins = batch["atom_types"], batch["spins"]
+        gn_rad = gn_ang = gn_spin = None
+        if batch.get("_direct_radial", False):
+            from . import pair_contraction
+            from .direct_projection import project, project_angular
+            types_count = self.c_param_2.shape[0]
+            radial_pair = types[batch["pair_i_rad"]] * types_count + types[batch["pair_j_rad"]]
+            angular_pair = types[batch["pair_i_ang"]] * types_count + types[batch["pair_j_ang"]]
+            if batch.get("_direct_angular", False):
+                gn_ang, _, inverse, harmonics, _ = project_angular(
+                    batch["rij_ang"], angular_pair, self.c_param_3, self.rc_angular, self.l_max_3b)
+                batch = dict(batch, d12inv_ang=inverse, blm=harmonics)
+            else:
+                gn_ang, _ = pair_contraction.paired_filter(
+                    batch["fk_ang"], batch["fkp_ang"], angular_pair, self.c_param_3)
+            gn_rad, _, gn_spin, _, _ = project(
+                batch["rij_rad"], radial_pair, self.c_param_2, self.spin_descriptor.c_spin, self.rc_radial)
+        q_struct, _, _ = self._structural_cached(batch, False, backend, gn_rad, gn_ang)
+        fk_spin = basis["fk"]
+        if gn_spin is None:
+            if fk_spin is None:
+                coord = self._spin_descriptor_coordinates(batch["rij_spin"], pi, pj, types)
+                dist = torch.linalg.vector_norm(coord, dim=-1).clamp_min(1e-12)
+                fk_spin = ops.chebyshev_basis(
+                    dist, self.spin_descriptor.cutoff_radial, self.spin_descriptor.basis_size_radial)
+            gn_spin = ops._type_contraction_mulsum(
+                fk_spin, pi, pj, types, self.spin_descriptor.c_spin)
+        geometry = basis["geometry"]
+        ordered = bool(batch.get("_ordered_centers", False))
+
+        qs_orig, _ = self.spin_descriptor._contract(
+            fk_spin, geometry, basis["phi"], pi, pj, types, radial=gn_spin, ordered=ordered)
+        ei_orig, _ = self._fit_cached(torch.cat((q_struct, qs_orig), dim=-1), batch)
+
+        rot = rot_matrices.to(device=spins.device, dtype=spins.dtype)
+        if rot.ndim == 2 and rot.shape == (3, 3):
+            spins_rot = spins @ rot.T
+        elif rot.ndim == 3 and rot.shape == (batch["num_structures"], 3, 3):
+            spins_rot = torch.bmm(rot[batch["struct_idx"]], spins.unsqueeze(-1)).squeeze(-1)
+        else:
+            raise ValueError("rot_matrices must have shape (3, 3) or (num_structures, 3, 3)")
+        active = self.spin_dof_type_active[types].to(spins_rot)
+        phi_rot = self.spin_descriptor._primitives(spins_rot * active[:, None])
+        qs_rot, _ = self.spin_descriptor._contract(
+            fk_spin, geometry, phi_rot, pi, pj, types, radial=gn_spin, ordered=ordered)
+        ei_rot, _ = self._fit_cached(torch.cat((q_struct, qs_rot), dim=-1), batch)
+
+        de_atom = ei_rot - ei_orig
+        de_struct = de_atom.new_zeros(batch["num_structures"]).index_add(
+            0, batch["struct_idx"], de_atom)
+        return de_struct / batch["natoms"].to(de_struct.dtype)
 
     def load_weights_from_nep_txt(self, path: str, *, allow_spin_wall_mismatch: bool = False):
         """Load trainable weights from a GPUMD nep.txt file into this model.

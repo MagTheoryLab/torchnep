@@ -72,7 +72,7 @@ class FusedClipAMSGrad:
     """
 
     @classmethod
-    def maybe_create(cls, optimizer, max_grad_norm: float):
+    def maybe_create(cls, optimizer, max_grad_norm: float, *, extra_wd_map=None):
         if os.environ.get("TORCHNEP_FUSED_OPT", "1") == "0":
             return None
         if not isinstance(optimizer, (torch.optim.Adam, torch.optim.AdamW)):
@@ -93,9 +93,9 @@ class FusedClipAMSGrad:
             return None
         if _extension() is None:
             return None
-        return cls(optimizer, params, float(max_grad_norm))
+        return cls(optimizer, params, float(max_grad_norm), extra_wd_map=extra_wd_map)
 
-    def __init__(self, optimizer, params, max_grad_norm: float):
+    def __init__(self, optimizer, params, max_grad_norm: float, *, extra_wd_map=None):
         self.optimizer = optimizer
         self.params = list(params)
         self.device = params[0].device
@@ -110,11 +110,23 @@ class FusedClipAMSGrad:
         self.total_numel = offsets[-1]
         self.offsets = torch.tensor(offsets, dtype=torch.int64, device=self.device)
         self.partial_buf = torch.empty(128, dtype=torch.float64, device=self.device)
-        self.step_buf = torch.empty(6, dtype=torch.float64, device=self.device)
+        self.step_buf = torch.empty(7, dtype=torch.float64, device=self.device)
         self.lr_t = torch.empty(1, dtype=torch.float64, device=self.device)
         self.step_t = torch.zeros(1, dtype=torch.float64, device=self.device)
         self.flat_grad = torch.empty(self.total_numel, dtype=self.dtype, device=self.device)
         self._empty_f64 = torch.empty(0, dtype=torch.float64, device=self.device)
+        if extra_wd_map:
+            by_id = {id(p): t for p, t in extra_wd_map.items()}
+            parts = [
+                by_id[id(p)].to(device=self.device, dtype=torch.float64).reshape(-1)
+                if id(p) in by_id
+                else torch.zeros(p.numel(), dtype=torch.float64, device=self.device)
+                for p in self.params
+            ]
+            flat = torch.cat(parts).contiguous()
+            self.extra_wd_flat = flat if bool((flat != 0).any()) else self._empty_f64
+        else:
+            self.extra_wd_flat = self._empty_f64
         self._ptr_cache_key = None
         self.param_ptrs = None
         self.grad_ptrs = None
@@ -218,6 +230,7 @@ class FusedClipAMSGrad:
             max_gn_t,
             self._empty_f64 if acc_t is None else acc_t,
             self._empty_f64 if metrics_t is None else metrics_t,
+            self.extra_wd_flat,
             self.total_numel,
             float(beta1),
             float(beta2),

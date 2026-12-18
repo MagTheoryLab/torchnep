@@ -172,12 +172,13 @@ from .train import (
     validate_response_group_disjoint, validate_response_holdout, build_data_lineage,
     record_response_split,
     load_response_dataset,
+    load_soc_rotation_dataset, _soc_rotation_step_indices, _soc_rotation_hinge_loss,
     validate_resume_data_lineage,
     _save_checkpoint, _load_checkpoint,
     _restore_scheduler_state,
     _trim_loss_log, _accumulate_true_loss_sums, _batch_objective,
     _load_finetune_weights, _read_resume_metadata,
-    _make_optimizer, _make_lr_scheduler, _scheduler_step,
+    _make_optimizer, _make_lr_scheduler, _scheduler_step, _apply_extra_decoupled_wd,
     _compile_check, _quiet_compile_logs, _maybe_enable_tf32,
     _clean_warning_format, _default_alloc_conf,
 )
@@ -526,13 +527,19 @@ def train_nep_sharded(
     stage2_pref_v      = config["stage2_pref_v"]
     stage2_pref_m      = config["stage2_pref_m"]
     stage2_pref_tau    = config["stage2_pref_tau"]
+    soc_rot_weight     = float(config.get("lambda_soc_rotation", 0.0))
+    soc_deadzone_ev    = float(config.get("soc_deadzone_mev", 0.2)) * 1e-3
+    soc_rotation_frames = load_soc_rotation_dataset(
+        config, energy_key=energy_key, config_file=config_file)
 
     # ---- Data: parse globally, retain 1/world_size in each device store ---
     _log("Data")
     _log("----")
     lineage_holder = [
         build_data_lineage(data_file, valid_file, valid_ratio, energy_key,
-                           config.get("lambda_spin_response", 0.0), response_file=response_file)
+                           config.get("lambda_spin_response", 0.0), response_file=response_file,
+                           soc_rotation_weight=soc_rot_weight,
+                           soc_rotation_file=config.get("soc_rotation_file", ""))
         if is_main else None
     ]
     dist.broadcast_object_list(lineage_holder, src=0)
@@ -660,7 +667,7 @@ def train_nep_sharded(
                                   dtype=torch.long, device=dev)
             name_pos = {t: i for i, t in
                         enumerate(orig_config["type_names"])}
-            for f_ in local_frames + (_stream_valid_local or []):
+            for f_ in local_frames + (_stream_valid_local or []) + soc_rotation_frames:
                 for s in set(f_["species"]):
                     present[name_pos[s]] = 1
             dist.all_reduce(present, op=dist.ReduceOp.MAX)
@@ -774,6 +781,9 @@ def train_nep_sharded(
         if valid_frames is not None:
             seen_species |= set(s for f in valid_frames
                                 for s in f["species"])
+        if soc_rotation_frames:
+            seen_species |= set(s for f in soc_rotation_frames
+                                for s in f["species"])
         keep = [t for t in orig_config["type_names"] if t in seen_species]
         removed = [t for t in orig_config["type_names"] if t not in keep]
         if removed:
@@ -845,6 +855,25 @@ def train_nep_sharded(
              f"step(s)/epoch; consider lowering `batch` or increasing "
              f"`epoch` if training under-converges.")
 
+    rot_local_frames = []
+    rot_local_real_flags = []
+    n_rot_total = len(soc_rotation_frames)
+    if soc_rotation_frames:
+        rot_sh_g = torch.Generator()
+        rot_sh_g.manual_seed(0)
+        rot_perm_sh = torch.randperm(n_rot_total, generator=rot_sh_g).tolist()
+        n_rot_local = (n_rot_total + world_size - 1) // world_size
+        rot_pad = n_rot_local * world_size - n_rot_total
+        rot_real_flags = [True] * n_rot_total
+        if rot_pad:
+            rot_perm_sh.extend(
+                rot_perm_sh[index % n_rot_total] for index in range(rot_pad))
+            rot_real_flags.extend([False] * rot_pad)
+        rot_local_idx = rot_perm_sh[rank * n_rot_local : (rank + 1) * n_rot_local]
+        rot_local_real_flags = rot_real_flags[rank * n_rot_local : (rank + 1) * n_rot_local]
+        rot_local_frames = [soc_rotation_frames[i] for i in rot_local_idx]
+    del soc_rotation_frames
+
     t0 = time.time()
     np_dtype = np.float64 if precision == "float64" else np.float32
     structures = preprocess_structures(local_frames, config, np_dtype)
@@ -852,6 +881,11 @@ def train_nep_sharded(
         preprocess_structures(response_frames, config, np_dtype)
         if response_enabled else None
     )
+    soc_rot_structures = (
+        preprocess_structures(rot_local_frames, config, np_dtype)
+        if rot_local_frames else None
+    )
+    del rot_local_frames
     for structure, is_real in zip(structures, local_real_flags):
         if not is_real:
             for label in ("energy", "forces", "virial", "mforces", "tau"):
@@ -937,6 +971,14 @@ def train_nep_sharded(
     )
     del response_structures
     configure_response_store(response_store, config)
+    soc_rot_store = (
+        StreamDataStore(soc_rot_structures, dev, dtype, config=config)
+        if soc_rot_structures is not None else None
+    )
+    del soc_rot_structures
+    if soc_rot_store is not None:
+        _log(f"  SO(3) rotation whitelist: {n_rot_total} frames ({soc_rot_store.n}/rank, "
+             f"lambda={soc_rot_weight:g}, deadzone={config['soc_deadzone_mev']:g} meV/atom)")
     valid_store = None
     valid_response_store = None
     if structures_v is not None:
@@ -1141,11 +1183,17 @@ def train_nep_sharded(
             local_real_flags=(
                 local_real_flags if model.spin_mode == 1 else None
             ))
-        model.set_q_scaler(*q_stats)
+        model.set_q_scaler(*q_stats, soc_qscaler_cap=config["soc_qscaler_cap"])
         if cuda_available:
             torch.cuda.synchronize()
         _log(f"  q_scaler in {time.time() - t_qs:.1f}s "
              f"(all-reduce across shards)")
+
+    if (finetune_from is None and resume_ckpt is None
+            and model.spin_descriptor is not None and config["soc_init_scale"] < 1.0):
+        model.spin_descriptor.apply_soc_init_scale(config["soc_init_scale"])
+        _log(f"  soc_init_scale: {config['soc_init_scale']:g} "
+             f"({int(model.spin_descriptor.soc_path_mask.sum())} SOC paths)")
 
     if finetune_from is not None and not model.spin_mode:
         align_finetune_energy_reference(model, data_store, energy_baseline_values,
@@ -1187,7 +1235,11 @@ def train_nep_sharded(
                        if n != "b1" and p.requires_grad]
     # weight_decay > 0 switches to AdamW (decoupled decay) — see train_nep.
     weight_decay = config["weight_decay"]
-    optimizer = _make_optimizer(trainable_named, lr, weight_decay)
+    weight_decay_soc = config["weight_decay_soc"]
+    optimizer = _make_optimizer(
+        trainable_named, lr, weight_decay, force_adamw=(weight_decay_soc > 0.0))
+    extra_wd_map = raw_model.soc_extra_weight_decay_map(weight_decay, weight_decay_soc)
+    extra_wd_entries = list(extra_wd_map.items())
     configure_joint_update(optimizer, config)
     if config["joint_rank4"]:
         _log("  joint_rank4: joint Adam displacement, rank 4, refresh <=24 steps")
@@ -1285,6 +1337,9 @@ def train_nep_sharded(
     }
     if raw_model.spin_mode == 1:
         cur_loss_weights["virial_components"] = 9
+    if soc_rot_weight > 0.0:
+        cur_loss_weights["lambda_soc_rotation"] = soc_rot_weight
+        cur_loss_weights["soc_deadzone_mev"] = config["soc_deadzone_mev"]
 
     # resume_ckpt / ckpt_path were resolved before data loading (the seed
     # peek); here the full training state is actually restored.
@@ -1304,7 +1359,7 @@ def train_nep_sharded(
         # SWA state so final collective evaluation stays in lockstep.
         info = _load_checkpoint(
             resume_ckpt, raw_model, optimizer, swa_model, dev)
-        if weight_decay > 0:  # see train_nep: reapply after state load
+        if weight_decay > 0 or weight_decay_soc > 0:  # see train_nep: reapply after state load
             for _g in optimizer.param_groups:
                 _g["weight_decay"] = weight_decay
         start_epoch = info["epoch"] + 1
@@ -1478,7 +1533,8 @@ def train_nep_sharded(
     from . import spin_ops
     fused_opt = (
         None if config["joint_rank4"]
-        else spin_ops.FusedClipAMSGrad.maybe_create(optimizer, max_grad_norm)
+        else spin_ops.FusedClipAMSGrad.maybe_create(
+            optimizer, max_grad_norm, extra_wd_map=extra_wd_map)
     )
     # GPU-side non-finite-gradient guard (FP32 and FP64 via fused_opt, or
     # PyTorch fused Adam AMP found_inf hook).
@@ -1494,6 +1550,7 @@ def train_nep_sharded(
         and not raw_model.spin_has_typewise_cutoff
         and dist.get_backend() == "nccl"
         and n_local >= 32 * min(batch_size, eval_batch_size)
+        and soc_rot_store is None
     )
     eval_graph_eligible = (
         compile_on and raw_model.spin_mode and not use_autograd_forces
@@ -1632,6 +1689,20 @@ def train_nep_sharded(
             global_counts = torch.as_tensor(counts, device=dev)
             dist.all_reduce(global_counts)
             global_counts = global_counts.clamp_min_(1).to(dtype)
+            if soc_rot_store is not None:
+                rot_step_batches = _soc_rotation_step_indices(
+                    soc_rot_store.n, len(batch_indices),
+                    seed=run_seed + epoch * world_size + rank)
+                rot_counts = np.array([
+                    sum(1 for idx in rot_indices if rot_local_real_flags[idx])
+                    for rot_indices in rot_step_batches
+                ], dtype=np.int64)
+                rot_global_counts = torch.as_tensor(rot_counts, device=dev)
+                dist.all_reduce(rot_global_counts)
+                rot_global_counts = rot_global_counts.clamp_min_(1).to(dtype)
+            else:
+                rot_step_batches = []
+                rot_global_counts = None
 
             do_swa = in_stage2 and swa_model is not None and epoch >= swa_start
             for store in (data_store, valid_store):
@@ -1748,6 +1819,22 @@ def train_nep_sharded(
                                 * curve_loss
                             )
 
+                    if soc_rot_store is not None:
+                        rot_indices = rot_step_batches[batch_index]
+                        rot_gen = torch.Generator()
+                        rot_gen.manual_seed(
+                            run_seed + epoch * 1_000_003 + batch_index * 1009 + rank * 7919)
+                        rot_hinge_sum = _soc_rotation_hinge_loss(
+                            raw_model, soc_rot_store, rot_indices,
+                            deadzone_ev=soc_deadzone_ev, generator=rot_gen,
+                            backend=train_backend,
+                            real_flags=rot_local_real_flags,
+                        )
+                        loss = loss + (
+                            world_size * soc_rot_weight * rot_hinge_sum
+                            / rot_global_counts[batch_index]
+                        )
+
                     optimizer.zero_grad(set_to_none=True)
                     loss.backward()
 
@@ -1770,10 +1857,13 @@ def train_nep_sharded(
 
                     if async_guard:
                         bad = (~torch.isfinite(gn_t)).to(dtype)
+                        ok_f = (1.0 - bad).to(torch.float64)
+                        _apply_extra_decoupled_wd(
+                            extra_wd_entries, optimizer.param_groups[0]["lr"],
+                            weight_decay, ok_factor=ok_f)
                         optimizer.found_inf = bad
                         optimizer.step()
                         n_bad_t += bad
-                        ok_f = (1.0 - bad).to(torch.float64)
                     else:
                         if config["joint_rank4"]:
                             bad = (~torch.isfinite(gn_t)).to(dtype)
@@ -1785,6 +1875,8 @@ def train_nep_sharded(
                         if not np.isfinite(gn):
                             optimizer.zero_grad(set_to_none=True)
                             continue
+                        _apply_extra_decoupled_wd(
+                            extra_wd_entries, optimizer.param_groups[0]["lr"], weight_decay)
                         optimizer_step(
                             optimizer, raw_model, batch,
                             (cur_pref_e, cur_pref_f, cur_pref_v, cur_pref_m, cur_pref_tau),

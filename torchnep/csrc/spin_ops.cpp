@@ -112,6 +112,7 @@ void fused_clip_amsgrad_step_cuda(
     at::Tensor lr_t, at::Tensor step_t,
     at::Tensor n_bad_t, at::Tensor max_gn_t,
     at::Tensor acc_t, at::Tensor metrics_t,
+    at::Tensor extra_wd_flat,
     int64_t total_numel, double beta1, double beta2, double eps,
     double weight_decay, double max_grad_norm, bool decoupled_wd);
 

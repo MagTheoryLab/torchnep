@@ -233,6 +233,21 @@ def format_config_summary(config: dict) -> List[str]:
     if config.get("weight_decay", 0.0):
         lines.append(f"  {tag('weight_decay'):10}  weight_decay "
                      f"{config['weight_decay']}")
+    if config.get("weight_decay_soc", 0.0):
+        lines.append(f"  {tag('weight_decay_soc'):10}  weight_decay_soc "
+                     f"{config['weight_decay_soc']}")
+    if config.get("soc_init_scale", 1.0) < 1.0:
+        lines.append(f"  {tag('soc_init_scale'):10}  soc_init_scale "
+                     f"{config['soc_init_scale']}")
+    if config.get("soc_qscaler_cap", False):
+        lines.append(f"  {tag('soc_qscaler_cap'):10}  soc_qscaler_cap 1")
+    if config.get("lambda_soc_rotation", 0.0) > 0.0:
+        lines.append(f"  {tag('lambda_soc_rotation'):10}  lambda_soc_rotation "
+                     f"{config['lambda_soc_rotation']}")
+        lines.append(f"  {tag('soc_deadzone_mev'):10}  soc_deadzone_mev "
+                     f"{config['soc_deadzone_mev']}")
+        lines.append(f"  {tag('soc_rotation_file'):10}  soc_rotation_file "
+                     f"{config['soc_rotation_file']}")
     if config.get("stage2"):
         lines.append("")
         lines.append("Training schedule (Stage 2)")
@@ -1358,7 +1373,8 @@ def record_response_split(lineage, indices):
 
 
 def build_data_lineage(data_file, valid_file, valid_ratio,
-                       energy_key="energy", response_weight=0.0, response_file=None):
+                       energy_key="energy", response_weight=0.0, response_file=None,
+                       soc_rotation_weight=0.0, soc_rotation_file=""):
     """Content-address the data contract saved in a training checkpoint."""
     def _identity(path):
         digest = hashlib.sha256()
@@ -1379,7 +1395,117 @@ def build_data_lineage(data_file, valid_file, valid_ratio,
     }
     if response_weight > 0:
         result["response"] = _identity(required_response_path(data_file, response_file))
+    if soc_rotation_weight > 0:
+        if not soc_rotation_file or not os.path.isfile(soc_rotation_file):
+            raise ValueError(f"soc_rotation_file does not exist: {soc_rotation_file}")
+        result["soc_rotation"] = _identity(soc_rotation_file)
     return result
+
+
+def load_soc_rotation_dataset(config, energy_key="energy", config_file=None):
+    """Load and validate the explicit low-risk whitelist for SO(3) spin regularization."""
+    weight = float(config.get("lambda_soc_rotation", 0.0))
+    if not math.isfinite(weight) or weight < 0.0:
+        raise ValueError("lambda_soc_rotation must be finite and non-negative")
+    if weight == 0.0:
+        return []
+    if not config.get("spin_mode", 0) or config.get("spin_soc", 0) != 1:
+        raise ValueError("lambda_soc_rotation requires model nep_spin with spin_soc 1")
+    raw_path = config.get("soc_rotation_file", "")
+    if not raw_path:
+        raise ValueError("lambda_soc_rotation > 0 requires soc_rotation_file")
+    path = os.fspath(raw_path)
+    if not os.path.isabs(path) and not os.path.isfile(path) and config_file is not None:
+        candidate = os.path.join(os.path.dirname(os.path.abspath(config_file)), path)
+        if os.path.isfile(candidate):
+            path = candidate
+    if not os.path.isfile(path):
+        raise ValueError(f"soc_rotation_file does not exist: {raw_path}")
+    frames = read_xyz(path, energy_key=energy_key, spin_mode=1)
+    if not frames:
+        raise ValueError(f"soc_rotation_file contains no frames: {path}")
+    validate_spin_frames(frames, "soc_rotation")
+    declared = set(config["type_names"])
+    active_species = set(config.get("spin_type") or config["type_names"])
+    has_active_spin = False
+    for index, frame in enumerate(frames):
+        for key in ("positions", "cell", "spins"):
+            if not np.isfinite(np.asarray(frame[key])).all():
+                raise ValueError(f"soc_rotation frame {index} has non-finite {key}")
+        unknown = set(frame["species"]) - declared
+        if unknown:
+            raise ValueError(f"soc_rotation frame {index} uses undeclared species: {sorted(unknown)}")
+        if not has_active_spin and any(
+            sp in active_species and float(np.linalg.norm(spin)) > 1e-12
+            for sp, spin in zip(frame["species"], frame["spins"])
+        ):
+            has_active_spin = True
+    if not has_active_spin:
+        raise ValueError("soc_rotation_file must contain at least one active nonzero spin")
+    return frames
+
+
+def sample_so3_matrices(count: int, *, generator: torch.Generator, device, dtype) -> torch.Tensor:
+    """Sample Haar-uniform proper 3x3 rotation matrices on SO(3)."""
+    if count <= 0:
+        return torch.empty((0, 3, 3), device=device, dtype=dtype)
+    z = torch.randn((count, 3, 3), generator=generator, dtype=torch.float64)
+    q, r = torch.linalg.qr(z)
+    diag = torch.diagonal(r, dim1=-2, dim2=-1)
+    sign = torch.where(diag >= 0, torch.ones_like(diag), -torch.ones_like(diag))
+    q = q * sign.unsqueeze(-2)
+    det = torch.linalg.det(q)
+    flip = torch.where(det < 0, -torch.ones_like(det), torch.ones_like(det))
+    q = torch.cat((q[..., :1] * flip[:, None, None], q[..., 1:]), dim=-1)
+    return q.to(device=device, dtype=dtype)
+
+
+def _soc_rotation_step_indices(n_local: int, num_steps: int, seed: int) -> List[List[int]]:
+    """Assign local whitelist frames evenly across optimizer steps within an epoch."""
+    if num_steps <= 0 or n_local <= 0:
+        return []
+    g = torch.Generator()
+    g.manual_seed(int(seed))
+    if n_local <= num_steps:
+        selected: List[List[int]] = []
+        while len(selected) < num_steps:
+            order = torch.randperm(n_local, generator=g).tolist()
+            for idx in order:
+                selected.append([idx])
+                if len(selected) == num_steps:
+                    break
+        return selected
+    order = torch.randperm(n_local, generator=g).tolist()
+    quotient, remainder = divmod(n_local, num_steps)
+    result: List[List[int]] = []
+    cursor = 0
+    for step in range(num_steps):
+        width = quotient + (1 if step < remainder else 0)
+        result.append(order[cursor:cursor + width])
+        cursor += width
+    return result
+
+
+def _soc_rotation_hinge_loss(raw_model, rot_store, indices, *, deadzone_ev: float,
+                             generator: torch.Generator, backend: str,
+                             real_flags=None):
+    """Evaluate squared dead-zone hinge over rotated whitelist frames."""
+    rot_batch = rot_store.collate(indices)
+    rots = sample_so3_matrices(
+        rot_batch["num_structures"],
+        generator=generator,
+        device=rot_batch["spins"].device,
+        dtype=rot_batch["spins"].dtype,
+    )
+    delta_epa = raw_model.compute_so3_spin_energy_delta(rot_batch, rots, backend=backend)
+    hinge = torch.relu(delta_epa.abs() - float(deadzone_ev)).square()
+    if real_flags is None:
+        return hinge.mean()
+    mask = torch.tensor(
+        [bool(real_flags[i]) for i in indices],
+        dtype=hinge.dtype, device=hinge.device,
+    )
+    return (hinge * mask).sum() + delta_epa.sum() * 0.0
 
 
 def response_data_path(data_file):
@@ -1685,7 +1811,7 @@ def _default_alloc_conf():
 from .joint_update import configure_joint_update, optimizer_step
 
 
-def _make_optimizer(named_params, lr, weight_decay):
+def _make_optimizer(named_params, lr, weight_decay, *, force_adamw: bool = False):
     """Adam (weight_decay=0) or AdamW (>0), fused for CUDA float32.
 
     weight_decay > 0 switches to AdamW (decoupled decay, the MACE-style
@@ -1710,7 +1836,7 @@ def _make_optimizer(named_params, lr, weight_decay):
     builds or exotic device combos on the default path.
     """
     params = [p for _, p in named_params]
-    cls = torch.optim.AdamW if weight_decay > 0 else torch.optim.Adam
+    cls = torch.optim.AdamW if (weight_decay > 0 or force_adamw) else torch.optim.Adam
     kwargs = dict(lr=lr, weight_decay=weight_decay, amsgrad=True)
     if (params and params[0].device.type == "cuda"
             and all(p.dtype == torch.float32 for p in params)):
@@ -1719,6 +1845,23 @@ def _make_optimizer(named_params, lr, weight_decay):
         except (RuntimeError, TypeError, ValueError):
             pass
     return cls(params, **kwargs)
+
+
+@torch.no_grad()
+def _apply_extra_decoupled_wd(extra_wd_entries, lr: float, base_wd: float, ok_factor=None):
+    """Apply masked extra decoupled decay before AdamW.step() on non-fused paths."""
+    if not extra_wd_entries or lr == 0.0:
+        return
+    denom = 1.0 - float(lr) * float(base_wd)
+    if denom <= 0.0:
+        raise ValueError("lr * weight_decay must be < 1")
+    coef = float(lr) / denom
+    for param, extra in extra_wd_entries:
+        if ok_factor is None:
+            factor = 1.0 - coef * extra
+        else:
+            factor = 1.0 - ok_factor.to(device=extra.device, dtype=extra.dtype) * (coef * extra)
+        param.mul_(factor.to(dtype=param.dtype))
 
 
 def _make_lr_scheduler(optimizer, mode, factor, patience, min_lr):
@@ -2641,7 +2784,9 @@ def train_nep(
     # snapshot and a later resume will fail rather than bless new contents.
     initial_data_lineage = build_data_lineage(
         data_file, valid_file, valid_ratio, energy_key,
-        config.get("lambda_spin_response", 0.0), response_file=response_file)
+        config.get("lambda_spin_response", 0.0), response_file=response_file,
+        soc_rotation_weight=config.get("lambda_soc_rotation", 0.0),
+        soc_rotation_file=config.get("soc_rotation_file", ""))
     frames = read_xyz(data_file, energy_key=energy_key, spin_mode=config.get("spin_mode", 0))
     _log(f"  read {len(frames)} structures from {data_file} "
          f"(energy label: {energy_key})")
@@ -2711,6 +2856,10 @@ def train_nep(
         config, data_file, valid_frames, energy_key, response_file=response_file)
     response_enabled = check_response_training(
         config, response_frames, valid_response_frames, valid_frames is not None, _log)
+    soc_rot_weight = float(config.get("lambda_soc_rotation", 0.0))
+    soc_deadzone_ev = float(config.get("soc_deadzone_mev", 0.2)) * 1e-3
+    soc_rotation_frames = load_soc_rotation_dataset(
+        config, energy_key=energy_key, config_file=config_file)
 
     # Single-GPU: per-epoch shuffle is done at iteration time via
     # torch.randperm(n_structs). We deliberately do NOT pre-sort by natoms
@@ -2730,6 +2879,9 @@ def train_nep(
         seen_species = set(s for f in frames for s in f["species"])
         if valid_frames is not None:
             seen_species |= set(s for f in valid_frames
+                                for s in f["species"])
+        if soc_rotation_frames:
+            seen_species |= set(s for f in soc_rotation_frames
                                 for s in f["species"])
         keep = [t for t in orig_config["type_names"] if t in seen_species]
         removed = [t for t in orig_config["type_names"] if t not in keep]
@@ -2751,6 +2903,11 @@ def train_nep(
         preprocess_structures(response_frames, config, np_dtype)
         if response_enabled else None
     )
+    soc_rot_structures = (
+        preprocess_structures(soc_rotation_frames, config, np_dtype)
+        if soc_rotation_frames else None
+    )
+    del soc_rotation_frames
     _log(f"  built neighbor lists in {time.time() - t0:.1f}s")
 
     max_NN_rad, max_NN_ang = compute_max_neighbors(structures)
@@ -2768,6 +2925,14 @@ def train_nep(
     )
     del response_structures
     configure_response_store(response_store, config)
+    soc_rot_store = (
+        StreamDataStore(soc_rot_structures, dev, dtype, config=config)
+        if soc_rot_structures is not None else None
+    )
+    del soc_rot_structures
+    if soc_rot_store is not None:
+        _log(f"  SO(3) rotation whitelist: {soc_rot_store.n} frames "
+             f"(lambda={soc_rot_weight:g}, deadzone={config['soc_deadzone_mev']:g} meV/atom)")
     if dev.type == "cuda":
         torch.cuda.synchronize()
     _log(f"  data store ready: dataset in host memory, batches streamed "
@@ -2958,10 +3123,16 @@ def train_nep(
             gpumd_init=use_gpumd_qscaler,
             return_rms=model.spin_mode == 1,
         )
-        model.set_q_scaler(*q_stats)
+        model.set_q_scaler(*q_stats, soc_qscaler_cap=config["soc_qscaler_cap"])
         if dev.type == "cuda":
             torch.cuda.synchronize()
         _log(f"  q_scaler in {time.time() - t0:.1f}s")
+
+    if (finetune_from is None and resume_ckpt is None
+            and model.spin_descriptor is not None and config["soc_init_scale"] < 1.0):
+        model.spin_descriptor.apply_soc_init_scale(config["soc_init_scale"])
+        _log(f"  soc_init_scale: {config['soc_init_scale']:g} "
+             f"({int(model.spin_descriptor.soc_path_mask.sum())} SOC paths)")
 
     if finetune_from is not None and not model.spin_mode:
         align_finetune_energy_reference(model, data_store, energy_baseline_values,
@@ -2997,7 +3168,11 @@ def train_nep(
         _log(compile_msg)
 
     weight_decay = config["weight_decay"]
-    optimizer = _make_optimizer(trainable_named, lr, weight_decay)
+    weight_decay_soc = config["weight_decay_soc"]
+    optimizer = _make_optimizer(
+        trainable_named, lr, weight_decay, force_adamw=(weight_decay_soc > 0.0))
+    extra_wd_map = raw_model.soc_extra_weight_decay_map(weight_decay, weight_decay_soc)
+    extra_wd_entries = list(extra_wd_map.items())
 
     configure_joint_update(optimizer, config)
     if config["joint_rank4"]:
@@ -3056,6 +3231,9 @@ def train_nep(
     }
     if raw_model.spin_mode == 1:
         cur_loss_weights["virial_components"] = 9
+    if soc_rot_weight > 0.0:
+        cur_loss_weights["lambda_soc_rotation"] = soc_rot_weight
+        cur_loss_weights["soc_deadzone_mev"] = config["soc_deadzone_mev"]
 
     # resume_ckpt / ckpt_path were resolved before data loading (the seed
     # peek); here the full training state is actually restored.
@@ -3073,7 +3251,7 @@ def train_nep(
             resume_ckpt, model, optimizer, swa_model, dev)
         # load_state_dict restores the checkpoint's param_groups, which
         # would silently zero a newly requested weight_decay — reapply it.
-        if weight_decay > 0:
+        if weight_decay > 0 or weight_decay_soc > 0:
             for _g in optimizer.param_groups:
                 _g["weight_decay"] = weight_decay
         start_epoch = info["epoch"] + 1
@@ -3239,7 +3417,8 @@ def train_nep(
     from . import spin_ops
     fused_opt = (
         None if config["joint_rank4"]
-        else spin_ops.FusedClipAMSGrad.maybe_create(optimizer, max_grad_norm)
+        else spin_ops.FusedClipAMSGrad.maybe_create(
+            optimizer, max_grad_norm, extra_wd_map=extra_wd_map)
     )
     # Non-finite-gradient guard flavour: with a fused CUDA optimizer the
     # skip runs GPU-side (no per-step host sync — the sync otherwise costs
@@ -3262,6 +3441,7 @@ def train_nep(
     capture_updates = (
         compile_on and raw_model.spin_mode and async_guard and not use_autograd_forces
         and torch.version.hip is None and not raw_model.spin_has_typewise_cutoff
+        and soc_rot_store is None
         and nframes >= 32 * min(batch_size, eval_batch_size))
     update_stream = torch.cuda.Stream(device=dev) if capture_updates else None
     acc = torch.zeros(2 if raw_model.spin_mode else 9, dtype=torch.float64, device=dev)
@@ -3383,6 +3563,11 @@ def train_nep(
                 )
             else:
                 response_batches = []
+            if soc_rot_store is not None:
+                rot_step_batches = _soc_rotation_step_indices(
+                    soc_rot_store.n, len(batch_indices), seed=run_seed + epoch)
+            else:
+                rot_step_batches = []
             _tp = [0.0, 0.0]
             if _PROF and dev.type == "cuda":
                 torch.cuda.reset_peak_memory_stats()
@@ -3463,6 +3648,17 @@ def train_nep(
                             * curve_loss
                         )
 
+                if soc_rot_store is not None:
+                    rot_indices = rot_step_batches[batch_index]
+                    rot_gen = torch.Generator()
+                    rot_gen.manual_seed(run_seed + epoch * 1_000_003 + batch_index * 1009)
+                    rot_loss = _soc_rotation_hinge_loss(
+                        raw_model, soc_rot_store, rot_indices,
+                        deadzone_ev=soc_deadzone_ev, generator=rot_gen,
+                        backend=train_backend,
+                    )
+                    loss = loss + soc_rot_weight * rot_loss
+
                 if fused_opt is not None:
                     if graph is not None:
                         fused_opt.zero_grads()
@@ -3489,15 +3685,20 @@ def train_nep(
 
                 if async_guard:
                     bad = (~torch.isfinite(gn_t)).to(dtype)
+                    ok_f = (1.0 - bad).to(torch.float64)
+                    _apply_extra_decoupled_wd(
+                        extra_wd_entries, optimizer.param_groups[0]["lr"],
+                        weight_decay, ok_factor=ok_f)
                     optimizer.found_inf = bad
                     optimizer.step()
                     n_bad_t.add_(bad)
-                    ok_f = (1.0 - bad).to(torch.float64)
                 else:
                     gn = float(gn_t)
                     if not np.isfinite(gn):
                         optimizer.zero_grad(set_to_none=True)
                         return
+                    _apply_extra_decoupled_wd(
+                        extra_wd_entries, optimizer.param_groups[0]["lr"], weight_decay)
                     optimizer_step(
                         optimizer, raw_model, batch,
                         (cur_pref_e, cur_pref_f, cur_pref_v, cur_pref_m, cur_pref_tau),

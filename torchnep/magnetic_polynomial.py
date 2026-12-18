@@ -4,6 +4,7 @@ Layout and parameter order follow force/nep_spin/spin_layout.cuh at fd358023.
 Geometry-only degree-zero paths are part of this descriptor, even at zero spin.
 """
 
+import math
 from typing import Tuple
 
 import torch
@@ -359,20 +360,28 @@ class MagneticPolynomialDescriptor(torch.nn.Module):
         self.spin_components = spin_components
         terms, centers = [], []
         path = 0
+        path_records = []
+        sector_paths = {key: [] for key, *_ in self.sectors}
+        sector_centers = {key: [] for key, *_ in self.sectors}
         if self.spin_soc:
             sectors = {key: offset for key, offset, *_ in self.sectors}
             for g in range(spin_l_max + 1):
                 for degree, j, offset in self.primitives:
                     for site in range(2 if degree else 1):
                         for o in range(abs(g-j), min(g+j, spin_l_max) + 1):
-                            target = sectors[(o, (-1)**g, (-1)**degree)]
+                            key = (o, (-1)**g, (-1)**degree)
+                            target = sectors[key]
+                            path_records.append((g, degree, j, o, key))
+                            sector_paths[key].append((path, g, degree, j, o))
                             for l1, l2, lo, a, b, m, value in COUPLINGS:
                                 if (l1, l2, lo) == (g, j, o):
                                     terms.append((g*g+a, offset+b, target+m, path, site, value))
                             path += 1
             for (j, parity, time), target, *_ in self.sectors:
+                key = (j, parity, time)
                 for p, (degree, rank, offset) in enumerate(self.primitives[1:]):
                     if rank == j and parity == 1 and time == (-1)**degree:
+                        sector_centers[key].append((p, degree, rank))
                         centers.extend((offset+m, target+m, p) for m in range(2*j+1))
         else:
             for (g, j), target, *_ in self.sectors:
@@ -386,6 +395,51 @@ class MagneticPolynomialDescriptor(torch.nn.Module):
                     if g == 0 and p > 0:
                         centers.extend((offset+a, target+a, p-1) for a in range(2*j+1))
         self.path_count = path
+        if self.spin_soc:
+            sector_has_pure_spin = {
+                key: (
+                    any(g == 0 and j == key[0] and key[0] > 0
+                        for _, g, _, j, _ in sector_paths[key])
+                    or any(rank == key[0] and key[0] > 0
+                           for _, _, rank in sector_centers[key])
+                )
+                for key, *_ in self.sectors
+            }
+            explicit_soc = [g > 0 and j > 0 for g, _, j, _, _ in path_records]
+            collision_soc = [
+                g > 0 and j == 0 and o > 0 and (o % 2 == 0) and sector_has_pure_spin[key]
+                for g, _, j, o, key in path_records
+            ]
+            pure_soc_cols = [False] * self.dim
+            iso_norm_cols = []
+            for key, _, _, col, scol in self.sectors:
+                ps = sector_paths[key]
+                cs = sector_centers[key]
+                is_pure_soc = (
+                    len(cs) == 0 and len(ps) > 0
+                    and all(g > 0 and j > 0 for _, g, _, j, _ in ps)
+                )
+                if is_pure_soc:
+                    for c in range(channels):
+                        pure_soc_cols[col + c] = True
+                        if scol is not None:
+                            pure_soc_cols[scol + c] = True
+                else:
+                    iso_norm_cols.append([col + c for c in range(channels)])
+        else:
+            explicit_soc = [False] * path
+            collision_soc = [False] * path
+            pure_soc_cols = [False] * self.dim
+            iso_norm_cols = []
+        explicit_t = torch.tensor(explicit_soc, dtype=torch.bool)
+        collision_t = torch.tensor(collision_soc, dtype=torch.bool)
+        self.register_buffer("soc_explicit_path_mask", explicit_t, persistent=False)
+        self.register_buffer("soc_collision_path_mask", collision_t, persistent=False)
+        self.register_buffer("soc_path_mask", explicit_t | collision_t, persistent=False)
+        self.register_buffer("pure_soc_col_mask", torch.tensor(pure_soc_cols, dtype=torch.bool), persistent=False)
+        iso_norm_t = (torch.tensor(iso_norm_cols, dtype=torch.long)
+                      if iso_norm_cols else torch.empty((0, channels), dtype=torch.long))
+        self.register_buffer("iso_norm_col_indices", iso_norm_t, persistent=False)
         # These immutable tables move with the model but do not enter checkpoints.
         for i, name in enumerate(("geometry", "spin", "output", "path", "neighbor")):
             self.register_buffer(name, torch.tensor([t[i] for t in terms], dtype=torch.long), persistent=False)
@@ -583,6 +637,17 @@ class MagneticPolynomialDescriptor(torch.nn.Module):
             noise = (0.01 * float(scale)) * torch.randn(
                 cs.shape, dtype=torch.float64, device=cs.device)
             cs.copy_((base.unsqueeze(0).unsqueeze(0) + noise).to(dtype=cs.dtype))
+
+    @torch.no_grad()
+    def apply_soc_init_scale(self, scale: float):
+        """Down-scale SOC path coupling weights in place on fresh initialization."""
+        scale = float(scale)
+        if not math.isfinite(scale) or not 0.0 < scale <= 1.0:
+            raise ValueError("soc_init_scale must be finite and in (0, 1]")
+        if not self.spin_soc or scale == 1.0 or not bool(self.soc_path_mask.any()):
+            return
+        factor = torch.where(self.soc_path_mask, scale, 1.0).to(self.weights)[:, None]
+        self.weights.mul_(factor)
 
     def _harmonics(self, xyz):
         fused = fused_harmonics(xyz, self.spin_l_max)
