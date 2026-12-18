@@ -391,6 +391,18 @@ def test_gpu_resident_gather_matches_cpu_collate(dtype, monkeypatch):
     ):
         torch.testing.assert_close(b_gpu[k], b_cpu[k], rtol=0, atol=0)
 
+    # Identical real edges, distinct radial/spin padding radii.
+    from torchnep.cuda_step_graph import SpinStepGraph
+    totals = [a[idx].sum(keepdims=True) for a in
+              (store_gpu._nat, store_gpu._nrad, store_gpu._nang, store_gpu._nspin)]
+    graph = SpinStepGraph(store_gpu, totals, len(idx), 5.5, headroom=0.05)
+    graph._init_gpu_static()
+    store_gpu.gather_gpu_batch(idx, target_static=graph.static, radii=graph.radii,
+                               shared_spin_edges=graph.shared_edges)
+    for key in ("pair_i_spin", "pair_j_spin", "rij_spin"):
+        torch.testing.assert_close(graph.static[key][:len(b_cpu[key])], b_cpu[key], rtol=0, atol=0)
+    assert graph.static["rij_spin"][-1].tolist() == [5.5, 0., 0.]
+
 
 @pytest.mark.skipif(not CUDA_OK, reason="requires NVIDIA CUDA")
 @pytest.mark.parametrize("dtype", [torch.float64, torch.float32])

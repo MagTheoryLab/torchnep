@@ -127,7 +127,7 @@ class SpinStepGraph:
         return self.structures
 
     def _init_layout(self, batch):
-        self.flags = {key: batch[key] for key in ("has_e", "has_f", "has_v", "has_m", "has_tau")}
+        # Keep shard-wide flags. Only the masks change between graph replays.
         keys = self.store._DEVICE_KEYS + self.store._SPIN_DEVICE_KEYS + ("energy_residual",)
         for key in keys:
             if self.shared_edges and key in ("pair_i_spin", "pair_j_spin", "rij_spin"):

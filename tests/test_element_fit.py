@@ -4,6 +4,19 @@ import torch
 from torchnep import element_fit
 
 
+@pytest.mark.skipif(not element_fit.available(), reason="requires native CUDA custom ops")
+def test_fp32_tanh_slope_near_saturation():
+    x = torch.tensor([[-4.125], [4.125]], device="cuda", dtype=torch.float32, requires_grad=True)
+    types = torch.zeros(2, device="cuda", dtype=torch.long)
+    u = x.new_ones(1, 1)
+    energy, fp = element_fit.ElementFit.apply(x, types, u.unsqueeze(0), u * 0, u)
+    # Unit weights expose the stored activation and its slope directly.
+    slope = (1 - energy.double().square()).float()[:, None]
+    dx, = torch.autograd.grad(energy.sum(), x)
+    for actual in (fp, dx):
+        torch.testing.assert_close(actual, slope, rtol=1e-6, atol=0)
+
+
 @pytest.mark.skipif(not element_fit.available(),
                     reason="requires native CUDA custom ops")
 @pytest.mark.parametrize("atoms", [1, 17, 592])

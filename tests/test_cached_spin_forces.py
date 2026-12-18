@@ -31,12 +31,25 @@ def _case(name='c3l2s2',case='triclinic',device='cpu',dtype=torch.float64):
     return model,batch
 
 
-def _raw(model,batch,forces=True,virial=True,backend="loop"):
+def _raw(model,batch,forces=True,virial=True,backend="loop",spin_grad=True):
     return model.compute_properties(batch['rij_rad'],batch['rij_ang'],
         batch['pair_i_rad'],batch['pair_j_rad'],batch['pair_i_ang'],batch['pair_j_ang'],
         batch['atom_types'],batch['N'],batch['struct_idx'],batch['num_structures'],
         spins=batch['spins'],rij_spin=batch['rij_spin'],pi_spin=batch['pair_i_spin'],pj_spin=batch['pair_j_spin'],
-        need_forces=forces,need_virial=virial,need_mforce=True,need_tau=True,create_graph=True,backend=backend)
+        need_forces=forces,need_virial=virial,need_mforce=spin_grad,need_tau=spin_grad,create_graph=True,backend=backend)
+
+
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.skipif(
+    not torch.cuda.is_available(), reason="CUDA required"))])
+def test_force_virial_training_without_spin_targets(device):
+    model, batch = _case(device=device)
+    params = tuple(model.parameters())
+    def gradients(spin_grad):
+        result = _raw(model, batch, spin_grad=spin_grad)
+        loss = sum(result[k].square().sum() for k in ("Etot", "forces", "virial"))
+        return torch.autograd.grad(loss, params)
+    for got, expected in zip(gradients(False), gradients(True)):
+        torch.testing.assert_close(got, expected, rtol=3e-9, atol=3e-10)
 
 
 def _loss(out):

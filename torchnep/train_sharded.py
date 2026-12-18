@@ -1659,8 +1659,6 @@ def train_nep_sharded(
                         headroom=0.05, allow_partial=True)
                     if ddp_graph is not None:
                         ddp_graph.configure_radial(raw_model, train_backend, has_forces or has_virial)
-                        cached_ddp_graph = ddp_graph
-                        cached_ddp_key = ddp_key
                 # All ranks must agree on graph vs non-graph so collectives stay aligned.
                 can_graph_t = torch.tensor([1 if ddp_graph is not None else 0],
                                            dtype=torch.int32, device=dev)
@@ -1668,6 +1666,9 @@ def train_nep_sharded(
                 if int(can_graph_t.item()) == 0:
                     ddp_graph = None
 
+            # A fallback on any rank releases the captured gradient storage on all ranks.
+            cached_ddp_graph = ddp_graph
+            cached_ddp_key = ddp_key
             if fused_opt is not None:
                 fused_opt.prepare_epoch(allocate_grads=(ddp_graph is not None))
 

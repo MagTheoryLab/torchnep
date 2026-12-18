@@ -626,7 +626,9 @@ class MagneticPolynomialDescriptor(torch.nn.Module):
             edge = torch.einsum('ec,eg,ep->ecgp', radial, geometry, phi[pair_j])
             density = phi.new_zeros(n_atoms, channels,
                                      geometry.shape[-1], self.spin_components).index_add(0, pair_i, edge)
-        if self._use_fused_coupling(density, phi):
+        # Raw-coordinate force training differentiates the coupling VJP again.
+        if (not geometry.requires_grad and (basis is None or not basis.requires_grad)
+                and self._use_fused_coupling(density, phi)):
             out, tensors = _SpinCoupleForward.apply(
                 density, phi, self.weights, self.center_mix,
                 self._sc_out_ptr, self._sc_out_geom, self._sc_out_spin, self._sc_out_path,

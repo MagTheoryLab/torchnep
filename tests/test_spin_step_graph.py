@@ -7,6 +7,62 @@ import torch
 from torchnep.cuda_step_graph import SpinStepGraph
 
 
+def _spin_frame():
+    config = dict(spin_mode=True, type_names=["Fe"], cutoff_radial=4., cutoff_angular=3.,
+                  basis_size_radial=2, basis_size_angular=2, l_max=[2])
+    frame = dict(natoms=2, atom_types=np.zeros(2, dtype=np.int64), spins=np.ones((2, 3)))
+    for kind in ("rad", "ang", "spin"):
+        frame["pair_i_" + kind] = np.array([0, 1])
+        frame["pair_j_" + kind] = np.array([1, 0])
+        frame["rij_" + kind] = np.array([[1., 0., 0.], [-1., 0., 0.]])
+    return config, frame
+
+
+def test_staged_ddp_label_missing_from_first_batch(monkeypatch):
+    from torchnep.train import StreamDataStore, _batch_objective
+
+    config, frame = _spin_frame()
+    frames = [frame] + [dict(frame, mforces=np.ones((2, 3)))] * 31
+    store = StreamDataStore(frames, torch.device("cpu"), torch.float32, config)
+    store.set_energy_reference(torch.zeros(1))
+    graph = SpinStepGraph.for_epoch(store, [[i] for i in range(32)], 4., allow_partial=True)
+    allocate = torch.empty
+    def unpinned(*args, **kwargs):
+        kwargs.pop("pin_memory", None)
+        return allocate(*args, **kwargs)
+    monkeypatch.setattr(torch, "empty", unpinned)
+    for i in (0, 1):
+        hosts = store._assemble_cpu([i], graph)
+        graph._ensure_static_from_layout()
+        graph._copy_inputs(hosts)
+        x = torch.tensor(0., requires_grad=True)
+        result = dict(Etot=x.expand(graph.structures), mforces=x.expand(graph.atoms, 3))
+        loss, _ = _batch_objective(graph.static, result, 1, torch.tensor([True]), (1.,)*5,
+                                   False, False, True, False, torch.tensor([1, 1, 1, 2, 1]), 2)
+        assert (loss.item(), torch.autograd.grad(loss, x)[0].item()) == (
+            (2., -4.) if i else (0., 0.))
+
+
+def test_gpu_resident_oom_keeps_cpu_collate(monkeypatch):
+    from torchnep import spin_ops
+    from torchnep.train import StreamDataStore
+
+    config, frame = _spin_frame()
+    store = StreamDataStore([frame], torch.device("cpu"), torch.float32, config)
+    def oom(*args, **kwargs):
+        raise torch.cuda.OutOfMemoryError()
+    with monkeypatch.context() as m:
+        m.setenv("TORCHNEP_GPU_RESIDENT", "1")
+        m.setattr(store, "device", torch.device("cuda"))
+        m.setattr(spin_ops, "_extension", lambda: object())
+        m.setattr(torch.cuda, "mem_get_info", lambda dev: (2**30, 2**30))
+        m.setattr(torch.Tensor, "to", oom)
+        store._init_gpu_resident()
+    assert not store._gpu_resident
+    store.set_energy_reference(torch.zeros(1))
+    assert store.collate([0])["N"] == 2
+
+
 @pytest.mark.parametrize("ineligible", [None, "short", "missing", "empty", "outlier", "contrast"])
 def test_graph_requires_uniform_labels_and_nonempty_similar_batches(ineligible):
     counts = np.full(65, 4)
@@ -95,13 +151,7 @@ def test_staged_padding_balances_isolated_self_edges(monkeypatch, real_edges):
 def test_graph_only_shares_identical_spin_edges(change):
     from torchnep.train import StreamDataStore
 
-    config = dict(spin_mode=True, type_names=["Fe"], cutoff_radial=4., cutoff_angular=3.,
-                  basis_size_radial=2, basis_size_angular=2, l_max=[2])
-    frame = dict(natoms=2, atom_types=np.zeros(2, dtype=np.int64), spins=np.ones((2, 3)))
-    for kind in ("rad", "ang", "spin"):
-        frame["pair_i_" + kind] = np.array([0, 1])
-        frame["pair_j_" + kind] = np.array([1, 0])
-        frame["rij_" + kind] = np.array([[1., 0., 0.], [-1., 0., 0.]])
+    config, frame = _spin_frame()
     if change in ("pair_i", "pair_j", "rij"):
         key = change + "_spin"
         frame[key] = frame[key][::-1].copy()

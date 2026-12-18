@@ -134,6 +134,37 @@ def _mark_rotation_scan(path, group, repeat_single=False):
     path.write_text("\n".join(rendered) + "\n")
 
 
+@pytest.mark.skipif(not torch.cuda.is_available() or torch.version.hip is not None,
+                    reason="requires NVIDIA CUDA graphs")
+@pytest.mark.parametrize("fallback", [True, False], ids=["eager_epoch", "scalar_lr_change"])
+def test_training_graph_recapture(tmp_path, monkeypatch, fallback):
+    import importlib
+    from torchnep import spin_ops
+
+    if fallback and not spin_ops.available():
+        pytest.skip("requires fused optimizer")
+    monkeypatch.setattr(importlib.import_module("torchnep.train"), "_PROF", 1)
+    monkeypatch.setenv("TORCHNEP_FUSED_OPT", "1" if fallback else "0")
+    config, xyz, _ = _write_case(tmp_path)
+    text = config.read_text().split("batch 1")[0] + "batch 2\neval_batch 8\nlr 0.001\n"
+    text += "epoch 3\n" if fallback else "epoch 2\nlr_scheduler step\nscheduler_patience 1\nscheduler_factor 0.5\n"
+    config.write_text(text)
+    lines = xyz.read_text().splitlines()[:5]
+    lines[1] = lines[1].split("response_group=")[0] + "Properties=" + lines[1].split("Properties=")[1]
+    frames = [lines] * 64
+    if fallback:
+        # Two monomers form a zero-edge batch only in epoch 2.
+        for i in torch.randperm(64, generator=torch.Generator().manual_seed(9))[:2].tolist():
+            frames[i] = ["1", lines[1], lines[2]]
+    xyz.write_text("".join("\n".join(frame) + "\n" for frame in frames))
+    out = tmp_path / "graph"
+    train_nep(str(config), str(xyz), output_dir=str(out), device="cuda",
+              use_compile=True, run_seed=7, restart=False, prediction_interval=0)
+    log = (out / "output.log").read_text()
+    assert log.count("replayed 30/32 CUDA training steps") == 2
+    assert "step(s) skipped" not in log
+
+
 def _assert_outputs(output):
     for name in (
         "nep_final.txt",

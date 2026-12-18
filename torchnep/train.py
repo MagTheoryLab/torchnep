@@ -609,10 +609,10 @@ class StreamDataStore:
             self._meta_dev = None
             self._gpu_resident = True
         except torch.cuda.OutOfMemoryError:
-            self._gpu_resident = False
             for attr in list(self.__dict__.keys()):
                 if attr.startswith("_gpu_"):
                     delattr(self, attr)
+            self._gpu_resident = False
             self._gpu_er = None
 
     def _ensure_meta_ring(self, meta_len: int):
@@ -636,7 +636,9 @@ class StreamDataStore:
         nat = self._nat[idx]
         nr = self._nrad[idx]
         na = self._nang[idx]
-        use_shared_spin = self.has_spin and (shared_spin_edges or self._same_spin_edges)
+        # The graph may use distinct padding radii even for identical real edges.
+        use_shared_spin = self.has_spin and (
+            shared_spin_edges if target_static is not None else self._same_spin_edges)
 
         atom_off = np.empty(B + 1, dtype=np.int64)
         atom_off[0] = 0
@@ -3390,6 +3392,8 @@ def train_nep(
             train_key = (
                 cur_pref_e, cur_pref_f, cur_pref_v, cur_pref_m, cur_pref_tau,
                 has_forces, has_virial, has_mforces, has_tau,
+                # PyTorch Adam captures a scalar LR, FusedClipAMSGrad reads lr_t.
+                optimizer.param_groups[0]["lr"] if fused_opt is None else None,
             )
             if capture_updates and not response_batches:
                 if (cached_train_graph is not None
@@ -3402,8 +3406,9 @@ def train_nep(
                         data_store, batch_indices, raw_model.spin_cutoff[0], headroom=0.05)
                     if graph is not None:
                         graph.configure_radial(raw_model, train_backend, has_forces or has_virial)
-                        cached_train_graph = graph
-                        cached_train_key = train_key
+            # An eager epoch releases the gradients referenced by the previous graph.
+            cached_train_graph = graph
+            cached_train_key = train_key
             if fused_opt is not None:
                 fused_opt.prepare_epoch(allocate_grads=(graph is not None))
             for store in (data_store, valid_store):

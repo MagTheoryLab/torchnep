@@ -59,6 +59,10 @@ __global__ void bucket_pack_kernel(
 // 2. Element-grouped 16-atom tiled ElementFit forward & backward-atom!
 //    Reuses W0[t] 16x across atoms of the same element -> ~4x faster!
 // ---------------------------------------------------------------------------
+// With --fmad=false, rounding z*z separately loses FP32 slope near saturation.
+__device__ inline float tanh_slope(float z) { return fmaf(-z, z, 1.0f); }
+__device__ inline double tanh_slope(double z) { return 1.0 - z * z; }
+
 template <typename scalar_t>
 __global__ void element_fit_fwd_tiled_kernel(
     const int64_t* __restrict__ order,
@@ -110,7 +114,7 @@ __global__ void element_fit_fwd_tiled_kernel(
         const scalar_t uh = ut[h];
         hidden[atom * H + h] = z;
         e_part += z * uh;
-        s_v[ty * H_pad + h] = uh * (scalar_t(1) - z * z);
+        s_v[ty * H_pad + h] = uh * tanh_slope(z);
       } else {
         s_v[ty * H_pad + h] = scalar_t(0);
       }
@@ -192,7 +196,7 @@ __global__ void element_fit_bwd_tiled_kernel(
       }
       if (atom >= 0 && h < H) {
         const scalar_t z = hidden[atom * H + h];
-        const scalar_t slope = scalar_t(1) - z * z;
+        const scalar_t slope = tanh_slope(z);
         const scalar_t v = ut[h] * slope;
         const scalar_t delta = v * (ae_val - scalar_t(2) * z * proj);
         dz_out[atom * H + h] = delta;
