@@ -47,7 +47,7 @@ import torch.nn as nn
 from .joint_update import configure_joint_update, optimizer_step
 from .model import NEPModel, gpumd_init_parameters
 from .data import (read_xyz, parse_nep_in, valid_split_indices,
-                   stratified_split_indices)
+                   stratified_split_indices, validate_soc_rotation_every)
 from . import ops
 from . import __version__
 from .predict import predict_from_store_sharded
@@ -529,6 +529,7 @@ def train_nep_sharded(
     stage2_pref_tau    = config["stage2_pref_tau"]
     soc_rot_weight     = float(config.get("lambda_soc_rotation", 0.0))
     soc_deadzone_ev    = float(config.get("soc_deadzone_mev", 0.2)) * 1e-3
+    soc_rot_every      = validate_soc_rotation_every(config.get("soc_rotation_every", 1))
     soc_rotation_frames = load_soc_rotation_dataset(
         config, energy_key=energy_key, config_file=config_file)
 
@@ -978,7 +979,8 @@ def train_nep_sharded(
     del soc_rot_structures
     if soc_rot_store is not None:
         _log(f"  SO(3) rotation whitelist: {n_rot_total} frames ({soc_rot_store.n}/rank, "
-             f"lambda={soc_rot_weight:g}, deadzone={config['soc_deadzone_mev']:g} meV/atom)")
+             f"lambda={soc_rot_weight:g}, deadzone={config['soc_deadzone_mev']:g} meV/atom, "
+             f"every={soc_rot_every})")
     valid_store = None
     valid_response_store = None
     if structures_v is not None:
@@ -1340,6 +1342,8 @@ def train_nep_sharded(
     if soc_rot_weight > 0.0:
         cur_loss_weights["lambda_soc_rotation"] = soc_rot_weight
         cur_loss_weights["soc_deadzone_mev"] = config["soc_deadzone_mev"]
+        if soc_rot_every != 1:
+            cur_loss_weights["soc_rotation_every"] = soc_rot_every
 
     # resume_ckpt / ckpt_path were resolved before data loading (the seed
     # peek); here the full training state is actually restored.
@@ -1550,7 +1554,6 @@ def train_nep_sharded(
         and not raw_model.spin_has_typewise_cutoff
         and dist.get_backend() == "nccl"
         and n_local >= 32 * min(batch_size, eval_batch_size)
-        and soc_rot_store is None
     )
     eval_graph_eligible = (
         compile_on and raw_model.spin_mode and not use_autograd_forces
@@ -1690,8 +1693,9 @@ def train_nep_sharded(
             dist.all_reduce(global_counts)
             global_counts = global_counts.clamp_min_(1).to(dtype)
             if soc_rot_store is not None:
+                n_rot_steps = (len(batch_indices) + soc_rot_every - 1) // soc_rot_every
                 rot_step_batches = _soc_rotation_step_indices(
-                    soc_rot_store.n, len(batch_indices),
+                    soc_rot_store.n, n_rot_steps,
                     seed=run_seed + epoch * world_size + rank)
                 rot_counts = np.array([
                     sum(1 for idx in rot_indices if rot_local_real_flags[idx])
@@ -1761,6 +1765,24 @@ def train_nep_sharded(
                     static_metrics.copy_(metrics)
 
                 def _ddp_allreduce():
+                    if soc_rot_store is not None and (batch_index % soc_rot_every == 0):
+                        rot_step = batch_index // soc_rot_every
+                        rot_indices = rot_step_batches[rot_step]
+                        rot_gen = torch.Generator()
+                        rot_gen.manual_seed(
+                            run_seed + epoch * 1_000_003 + batch_index * 1009 + rank * 7919)
+                        rot_hinge_sum = _soc_rotation_hinge_loss(
+                            raw_model, soc_rot_store, rot_indices,
+                            deadzone_ev=soc_deadzone_ev, generator=rot_gen,
+                            backend=train_backend,
+                            real_flags=rot_local_real_flags,
+                        )
+                        rot_loss = (
+                            world_size * soc_rot_weight * rot_hinge_sum
+                            / rot_global_counts[rot_step]
+                        )
+                        fused_opt.add_loss_grads_to_flat(rot_loss)
+                        del rot_loss, rot_hinge_sum
                     dist.all_reduce(fused_opt.flat_grad, op=dist.ReduceOp.AVG)
 
                 def _ddp_opt():
@@ -1819,8 +1841,9 @@ def train_nep_sharded(
                                 * curve_loss
                             )
 
-                    if soc_rot_store is not None:
-                        rot_indices = rot_step_batches[batch_index]
+                    if soc_rot_store is not None and (batch_index % soc_rot_every == 0):
+                        rot_step = batch_index // soc_rot_every
+                        rot_indices = rot_step_batches[rot_step]
                         rot_gen = torch.Generator()
                         rot_gen.manual_seed(
                             run_seed + epoch * 1_000_003 + batch_index * 1009 + rank * 7919)
@@ -1832,7 +1855,7 @@ def train_nep_sharded(
                         )
                         loss = loss + (
                             world_size * soc_rot_weight * rot_hinge_sum
-                            / rot_global_counts[batch_index]
+                            / rot_global_counts[rot_step]
                         )
 
                     optimizer.zero_grad(set_to_none=True)

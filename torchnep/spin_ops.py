@@ -63,6 +63,46 @@ def _extension():
     return _EXTENSION
 
 
+def accumulate_autograd_into_flat_grad(
+    loss: torch.Tensor,
+    params,
+    flat_grad: torch.Tensor,
+    param_slices=None,
+) -> None:
+    """Compute ``d(loss)/d(params)`` via ``autograd.grad`` and add in-place into ``flat_grad``.
+
+    Never touches ``p.grad`` so CUDA-graph-bound gradient storage addresses and
+    values remain intact.
+    """
+    if flat_grad.is_cuda and torch.cuda.is_current_stream_capturing():
+        raise RuntimeError(
+            "accumulate_autograd_into_flat_grad must run outside CUDA graph capture"
+        )
+    param_list = list(params)
+    if param_slices is None:
+        offset = 0
+        slices = []
+        for p in param_list:
+            n = p.numel()
+            slices.append((offset, offset + n))
+            offset += n
+        param_slices = tuple(slices)
+    if len(param_slices) != len(param_list):
+        raise ValueError("param_slices length must match params length")
+    total_numel = param_slices[-1][1] if param_slices else 0
+    if flat_grad.ndim != 1 or flat_grad.numel() != total_numel:
+        raise ValueError(
+            f"flat_grad shape mismatch: expected ({total_numel},), got {tuple(flat_grad.shape)}"
+        )
+    if not param_list:
+        return
+    grads = torch.autograd.grad(loss, param_list, allow_unused=True)
+    with torch.no_grad():
+        for (start, end), g in zip(param_slices, grads):
+            if g is not None:
+                flat_grad[start:end].add_(g.reshape(-1).to(dtype=flat_grad.dtype))
+
+
 class FusedClipAMSGrad:
     """Single-launch CUDA FP32/FP64 clip + AMSGrad Adam/AdamW over PyTorch optimizer state.
 
@@ -108,6 +148,9 @@ class FusedClipAMSGrad:
         for p in self.params:
             offsets.append(offsets[-1] + p.numel())
         self.total_numel = offsets[-1]
+        self.param_slices = tuple(
+            (offsets[i], offsets[i + 1]) for i in range(len(self.params))
+        )
         self.offsets = torch.tensor(offsets, dtype=torch.int64, device=self.device)
         self.partial_buf = torch.empty(128, dtype=torch.float64, device=self.device)
         self.step_buf = torch.empty(7, dtype=torch.float64, device=self.device)
@@ -198,6 +241,12 @@ class FusedClipAMSGrad:
         self._refresh_grad_ptrs()
         _extension().fused_pack_grads(
             self.grad_ptrs, self.offsets, self.flat_grad
+        )
+
+    def add_loss_grads_to_flat(self, loss: torch.Tensor) -> None:
+        """Accumulate ``d(loss)/d(self.params)`` in-place into ``self.flat_grad``."""
+        accumulate_autograd_into_flat_grad(
+            loss, self.params, self.flat_grad, param_slices=self.param_slices
         )
 
     def step(self, n_bad_t: torch.Tensor, max_gn_t: torch.Tensor, *,

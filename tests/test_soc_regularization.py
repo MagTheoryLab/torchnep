@@ -1,6 +1,8 @@
 """Tests for pure-training-side SOC regularization (dual-pillar defense)."""
 
 import ast
+import copy
+import json
 import math
 import os
 from pathlib import Path
@@ -15,7 +17,7 @@ import pytest
 import torch
 
 from torchnep import spin_ops, spin_schema
-from torchnep.data import parse_nep_in, read_xyz
+from torchnep.data import parse_nep_in, read_xyz, validate_soc_rotation_every
 from torchnep.magnetic_polynomial import MagneticPolynomialDescriptor
 from torchnep.model import NEPModel
 from torchnep.nep import NEPCalculator
@@ -23,7 +25,10 @@ from torchnep.response_refine import refine_response
 from torchnep.train import (
     StreamDataStore,
     _apply_extra_decoupled_wd,
+    _batch_objective,
     _make_optimizer,
+    _soc_rotation_hinge_loss,
+    _soc_rotation_step_indices,
     compute_q_scaler,
     load_soc_rotation_dataset,
     preprocess_structures,
@@ -40,6 +45,7 @@ SOC_TRAIN_KEYS = (
     "lambda_soc_rotation",
     "soc_deadzone_mev",
     "soc_rotation_file",
+    "soc_rotation_every",
 )
 
 
@@ -1116,6 +1122,7 @@ def test_soc_config_validation_and_default_backward_compat(tmp_path):
         f"lambda_soc_rotation 1.0\nsoc_rotation_file {train_xyz}\n",
         "soc_deadzone_mev 0.1\n",
         f"soc_rotation_file {train_xyz}\n",
+        "soc_rotation_every 2\n",
     ):
         p = tmp_path / "bad_nonmag.in"
         p.write_text(base_nonmag + bad_line)
@@ -1139,11 +1146,27 @@ def test_soc_config_validation_and_default_backward_compat(tmp_path):
         "lambda_soc_rotation -1.0\n",
         "soc_deadzone_mev -0.1\n",
         "soc_init_scale 0.5\nsoc_init_scale 0.5\n",
+        "soc_rotation_every 0\n",
+        "soc_rotation_every -1\n",
+        "soc_rotation_every -8\n",
+        "soc_rotation_every 1.5\n",
+        "soc_rotation_every 2.0\n",
+        "soc_rotation_every abc\n",
+        "soc_rotation_every\n",
+        "soc_rotation_every 2 3\n",
+        "soc_rotation_every 2\nsoc_rotation_every 2\n",
     ):
         p = tmp_path / "bad_soc.in"
         p.write_text(base_soc + bad_line)
         with pytest.raises(ValueError):
             parse_nep_in(str(p))
+
+    for bad_val in (0, -2, 1.5, 1.0, True, False, None, "0", "-3", "1.5", "1_0", "abc", ""):
+        with pytest.raises(ValueError, match="soc_rotation_every"):
+            validate_soc_rotation_every(bad_val)
+    assert validate_soc_rotation_every(1) == 1
+    assert validate_soc_rotation_every(np.int64(4)) == 4
+    assert validate_soc_rotation_every("8") == 8
 
     for bad_file in (empty_xyz, zero_spin_xyz):
         p = tmp_path / "bad_wl.in"
@@ -1151,8 +1174,10 @@ def test_soc_config_validation_and_default_backward_compat(tmp_path):
         cfg = parse_nep_in(str(p))
         with pytest.raises(ValueError):
             load_soc_rotation_dataset(cfg, config_file=str(p))
+        with pytest.raises(ValueError, match="soc_rotation_every"):
+            load_soc_rotation_dataset(dict(cfg, soc_rotation_every=0), config_file=str(p))
 
-    # 3) Defaults & byte-exact backward compatibility when all 6 keys are default/omitted.
+    # 3) Defaults & byte-exact backward compatibility when all 7 keys are default/omitted.
     plain_in = tmp_path / "plain.in"
     plain_in.write_text(
         base_soc + "cutoff 4.2 3.8\nn_max 2 2\nbasis_size 6 6\nl_max 2 2 1\n"
@@ -1163,8 +1188,10 @@ def test_soc_config_validation_and_default_backward_compat(tmp_path):
     explicit_default_in.write_text(
         plain_in.read_text()
         + "soc_init_scale 1.0\nsoc_qscaler_cap 0\nweight_decay_soc 0.0\n"
-        "lambda_soc_rotation 0.0\nsoc_deadzone_mev 0.2\n"
+        "lambda_soc_rotation 0.0\nsoc_deadzone_mev 0.2\nsoc_rotation_every 1\n"
     )
+    every8_in = tmp_path / "every8.in"
+    every8_in.write_text(plain_in.read_text() + "soc_rotation_every 8\n")
     cfg_plain = parse_nep_in(str(plain_in))
     assert cfg_plain["soc_init_scale"] == 1.0
     assert cfg_plain["soc_qscaler_cap"] is False
@@ -1172,6 +1199,8 @@ def test_soc_config_validation_and_default_backward_compat(tmp_path):
     assert cfg_plain["lambda_soc_rotation"] == 0.0
     assert cfg_plain["soc_deadzone_mev"] == 0.2
     assert cfg_plain["soc_rotation_file"] == ""
+    assert cfg_plain["soc_rotation_every"] == 1
+    assert parse_nep_in(str(every8_in))["soc_rotation_every"] == 8
 
     out_a = tmp_path / "compat_a"
     out_b = tmp_path / "compat_b"
@@ -1222,3 +1251,428 @@ def test_soc_config_validation_and_default_backward_compat(tmp_path):
         response_file=str(resp_xyz),
     )
     assert (tmp_path / "refined").is_dir()
+
+
+@pytest.mark.parametrize(
+    "device_name,dtype,rtol,atol",
+    [
+        ("cpu", torch.float64, 1e-12, 1e-12),
+        ("cpu", torch.float32, 1e-5, 1e-5),
+        ("cuda", torch.float64, 1e-12, 1e-12),
+        ("cuda", torch.float32, 1e-5, 1e-5),
+    ],
+)
+def test_soc_rotation_flat_grad_injection_parity(tmp_path, device_name, dtype, rtol, atol):
+    if device_name == "cuda" and not torch.cuda.is_available():
+        pytest.skip("CUDA required for GPU flat_grad rotation gradient injection test")
+
+    dev = torch.device(device_name)
+    np_dtype = np.float64 if dtype == torch.float64 else np.float32
+    rng = np.random.default_rng(707)
+    main_frames = [_isotropic_cubic_frame(rng, noise_e=1e-3, noise_f=1e-2, noise_mf=1e-2) for _ in range(2)]
+    wl_frames = [_isotropic_cubic_frame(rng, with_labels=False) for _ in range(2)]
+
+    # Single-species Fe-only frame leaves Ni fitting-net parameters unused (tests allow_unused=True).
+    fe_only = dict(wl_frames[0])
+    fe_only["species"] = ["Fe"] * len(fe_only["species"])
+    fe_only["spins"] = fe_only["spins"].copy()
+
+    cfg_path = tmp_path / "nep_grad.in"
+    cfg_path.write_text(
+        "model nep_spin\nversion 4\ntype 2 Fe Ni\n"
+        "cutoff 4.2 3.8\nn_max 2 2\nbasis_size 6 6\nl_max 2 2 1\n"
+        "spin_cutoff 4.0\nspin_n_max 2\nspin_basis_size 6\nspin_l_max 2\n"
+        "spin_order 2\nspin_soc 1\nneuron 8\n"
+    )
+    cfg = parse_nep_in(str(cfg_path))
+    main_store = StreamDataStore(preprocess_structures(main_frames, cfg, np_dtype), dev, dtype, config=cfg)
+    wl_store = StreamDataStore(preprocess_structures(wl_frames, cfg, np_dtype), dev, dtype, config=cfg)
+    fe_store = StreamDataStore(preprocess_structures([fe_only], cfg, np_dtype), dev, dtype, config=cfg)
+
+    torch.manual_seed(77)
+    model_ref = NEPModel(cfg).to(device=dev, dtype=dtype)
+    q_stats = compute_q_scaler(model_ref, main_store, backend="loop", batch_size=2, return_rms=True)
+    model_ref.set_q_scaler(*q_stats, soc_qscaler_cap=True)
+    main_store.set_energy_reference(model_ref.energy_baseline)
+    model_ref.train()
+    model_inj = copy.deepcopy(model_ref)
+    model_inj.train()
+
+    main_batch = main_store.collate([0, 1])
+    main_batch["need_mforce"] = True
+    main_batch["need_tau"] = False
+    global_counts = torch.tensor([2, 32, 2, 32, 0], dtype=dtype, device=dev)
+    world_size = 2
+    soc_rot_weight = 1.5
+    rot_global_count = torch.tensor(2.0, dtype=dtype, device=dev)
+    backend = "mulsum" if (device_name == "cuda" and spin_ops.available()) else "loop"
+
+    def _losses(m, rot_s, rot_idx, real_flags):
+        m_batch = dict(main_batch)
+        res = m.compute_properties_cached(
+            m_batch, need_forces=True, need_virial=False, backend=backend, include_baseline=False
+        )
+        main_loss, _ = _batch_objective(
+            m_batch,
+            res,
+            m.spin_mode,
+            m.spin_dof_type_active,
+            (1.0, 1.0, 0.0, 1.0, 0.0),
+            True,
+            False,
+            True,
+            False,
+            global_counts,
+            world_size,
+        )
+        rot_gen = torch.Generator().manual_seed(1234)
+        rot_hinge = _soc_rotation_hinge_loss(
+            m,
+            rot_s,
+            rot_idx,
+            deadzone_ev=0.0,
+            generator=rot_gen,
+            backend=backend,
+            real_flags=real_flags,
+        )
+        rot_loss = world_size * soc_rot_weight * rot_hinge / rot_global_count
+        return main_loss, rot_loss
+
+    ref_params = [p for n, p in model_ref.named_parameters() if n != "b1" and p.requires_grad]
+    inj_params = [p for n, p in model_inj.named_parameters() if n != "b1" and p.requires_grad]
+    fused_opt = None
+    if device_name == "cuda" and spin_ops._extension() is not None:
+        opt_inj = _make_optimizer([(f"p{i}", p) for i, p in enumerate(inj_params)], lr=1e-3, weight_decay=0.0)
+        fused_opt = spin_ops.FusedClipAMSGrad.maybe_create(opt_inj, max_grad_norm=10.0)
+        assert fused_opt is not None
+
+    max_diff_limit = 1e-12 if dtype == torch.float64 else 1e-5
+    for case_name, rot_s, rot_idx, r_flags, expect_nonzero in (
+        ("active_all", wl_store, [0, 1], [True, True], True),
+        ("padding_only", wl_store, [0, 1], [False, False], False),
+        ("partial_species_unused", fe_store, [0], [True], True),
+    ):
+        for p in ref_params:
+            p.grad = None
+        m_ref, r_ref = _losses(model_ref, rot_s, rot_idx, r_flags)
+        (m_ref + r_ref).backward()
+
+        m_inj, r_inj = _losses(model_inj, rot_s, rot_idx, r_flags)
+        if fused_opt is not None:
+            fused_opt.ensure_grads_allocated()
+            grad_ptrs_before = [p.grad.data_ptr() for p in inj_params]
+            fused_opt.zero_grads()
+            m_inj.backward()
+            main_grad_snap = [p.grad.detach().clone() for p in inj_params]
+            fused_opt.pack_grads()
+            flat_grad = fused_opt.flat_grad
+            flat_ptr_before = flat_grad.data_ptr()
+            packed_main_snap = flat_grad.detach().clone()
+            fused_opt.add_loss_grads_to_flat(r_inj)
+            slices = fused_opt.param_slices
+        else:
+            for p in inj_params:
+                if p.grad is None:
+                    p.grad = torch.zeros_like(p)
+                else:
+                    p.grad.zero_()
+            grad_ptrs_before = [p.grad.data_ptr() for p in inj_params]
+            m_inj.backward()
+            main_grad_snap = [p.grad.detach().clone() for p in inj_params]
+            slices = []
+            off = 0
+            for p in inj_params:
+                slices.append((off, off + p.numel()))
+                off += p.numel()
+            flat_grad = torch.cat([p.grad.reshape(-1) for p in inj_params]).contiguous()
+            flat_ptr_before = flat_grad.data_ptr()
+            packed_main_snap = flat_grad.detach().clone()
+            spin_ops.accumulate_autograd_into_flat_grad(r_inj, inj_params, flat_grad, param_slices=slices)
+
+        assert flat_grad.data_ptr() == flat_ptr_before
+        delta_norm = float((flat_grad - packed_main_snap).abs().max())
+        if expect_nonzero:
+            assert delta_norm > 1e-6, f"{case_name} produced unexpectedly tiny rot delta: {delta_norm}"
+        else:
+            assert delta_norm == 0.0, f"{case_name} expected zero rot delta, got {delta_norm}"
+
+        for p_ref, p_inj, ptr_before, g_snap, (start, end) in zip(
+            ref_params, inj_params, grad_ptrs_before, main_grad_snap, slices
+        ):
+            assert p_inj.grad is not None and p_inj.grad.data_ptr() == ptr_before
+            assert torch.equal(p_inj.grad, g_snap)
+            g_inj = flat_grad[start:end].view_as(p_inj)
+            assert p_ref.grad is not None
+            torch.testing.assert_close(g_inj, p_ref.grad, rtol=rtol, atol=atol)
+            assert float((g_inj - p_ref.grad).abs().max()) < max_diff_limit
+
+
+def test_soc_rotation_every_single_and_ddp_regression(tmp_path, monkeypatch):
+    rng = np.random.default_rng(808)
+    train_frames = [_isotropic_cubic_frame(rng, noise_e=1e-3, noise_f=1e-2, noise_mf=1e-2) for _ in range(16)]
+    wl_frames = [_isotropic_cubic_frame(rng, with_labels=False) for _ in range(3)]
+    train8_xyz = tmp_path / "train8.xyz"
+    train16_xyz = tmp_path / "train16.xyz"
+    wl_xyz = tmp_path / "wl.xyz"
+    _write_xyz(train8_xyz, train_frames[:8])
+    _write_xyz(train16_xyz, train_frames)
+    _write_xyz(wl_xyz, wl_frames)
+
+    base_cfg = (
+        "model nep_spin\nversion 4\ntype 2 Fe Ni\n"
+        "cutoff 4.2 3.8\nn_max 2 2\nbasis_size 6 6\nl_max 2 2 1\n"
+        "spin_cutoff 4.0\nspin_n_max 2\nspin_basis_size 6\nspin_l_max 2\n"
+        "spin_order 2\nspin_soc 1\nneuron 8\n"
+        "lambda_e 1.0\nlambda_f 1.0\nlambda_v 0.0\nlambda_m 1.0\nlambda_tau 0.0\n"
+        "soc_init_scale 0.05\nsoc_qscaler_cap 1\nweight_decay_soc 0.05\n"
+        f"lambda_soc_rotation 10.0\nsoc_deadzone_mev 0.05\nsoc_rotation_file {wl_xyz}\n"
+        "lr 1e-3\nbatch 2\nepoch 2\n"
+    )
+
+    # 1) Single-device train_nep with soc_rotation_every = 1 (vs omitted), 2, and 10 (> steps/epoch=4).
+    import torchnep.train as train_mod
+
+    recorded = []
+    orig_hinge = train_mod._soc_rotation_hinge_loss
+
+    def _spy_hinge(raw_model, rot_store, indices, **kwargs):
+        recorded.append(list(indices))
+        return orig_hinge(raw_model, rot_store, indices, **kwargs)
+
+    monkeypatch.setattr(train_mod, "_soc_rotation_hinge_loss", _spy_hinge)
+
+    outputs = {}
+    for tag, extra in (("omit", ""), ("every1", "soc_rotation_every 1\n"), ("every2", "soc_rotation_every 2\n"), ("every10", "soc_rotation_every 10\n")):
+        recorded.clear()
+        cfg_file = tmp_path / f"single_{tag}.in"
+        cfg_file.write_text(base_cfg + extra)
+        out_dir = tmp_path / f"single_{tag}"
+        train_nep(
+            str(cfg_file),
+            str(train8_xyz),
+            output_dir=str(out_dir),
+            device="cpu",
+            precision="float64",
+            restart=False,
+            prediction_interval=1000,
+            checkpoint_interval=1000,
+            run_seed=23,
+        )
+        outputs[tag] = (out_dir, list(recorded))
+        txt = (out_dir / "nep_final.txt").read_text()
+        for key in SOC_TRAIN_KEYS:
+            assert key not in txt
+        loss_rows = [
+            line.split()
+            for line in (out_dir / "loss.out").read_text().splitlines()
+            if line.strip() and not line.lstrip().startswith("#")
+        ]
+        assert len(loss_rows) == 2
+        assert all(math.isfinite(float(x)) for row in loss_rows for x in row[1:])
+
+    assert len(outputs["omit"][1]) == 8
+    assert outputs["every1"][1] == outputs["omit"][1]
+    assert (outputs["every1"][0] / "loss.out").read_text() == (outputs["omit"][0] / "loss.out").read_text()
+    assert (outputs["every1"][0] / "nep_final.txt").read_text() == (outputs["omit"][0] / "nep_final.txt").read_text()
+
+    calls_k2 = outputs["every2"][1]
+    assert len(calls_k2) == 4  # 2 epochs * ceil(4 / 2)
+    for ep in range(2):
+        ep_calls = calls_k2[ep * 2 : (ep + 1) * 2]
+        assert sorted(len(c) for c in ep_calls) == [1, 2]
+        assert sorted(i for c in ep_calls for i in c) == [0, 1, 2]
+
+    calls_k10 = outputs["every10"][1]
+    assert len(calls_k10) == 2  # 2 epochs * ceil(4 / 10)
+    for c in calls_k10:
+        assert sorted(c) == [0, 1, 2]
+
+    # 2) Structural check: train_sharded no longer blocks capture_updates with `soc_rot_store is None`.
+    sharded_src = (REPO_ROOT / "torchnep" / "train_sharded.py").read_text()
+    assert "and soc_rot_store is None" not in sharded_src
+
+    # 3) 2-rank gloo DDP train_nep_sharded with soc_rotation_every 2 (8/rank -> 4 steps/epoch, 2/rank wl).
+    ddp_cfg = tmp_path / "ddp_every2.in"
+    ddp_cfg.write_text(base_cfg + "soc_rotation_every 2\n")
+    ddp_out = tmp_path / "ddp_every2"
+    driver = tmp_path / "run_ddp_every2.py"
+    driver.write_text(
+        "import json, os, sys\n"
+        "import torch.distributed as dist\n"
+        "import torchnep.train_sharded as ts\n"
+        "calls = []\n"
+        "orig = ts._soc_rotation_hinge_loss\n"
+        "def spy(raw_model, rot_store, indices, **kwargs):\n"
+        "    calls.append(list(indices))\n"
+        "    return orig(raw_model, rot_store, indices, **kwargs)\n"
+        "ts._soc_rotation_hinge_loss = spy\n"
+        "ts.train_nep_sharded(\n"
+        "    sys.argv[1], sys.argv[2], output_dir=sys.argv[3],\n"
+        "    precision='float64', use_compile=False, restart=False, prediction_interval=1000,\n"
+        "    checkpoint_interval=1000, run_seed=23,\n"
+        ")\n"
+        "rank = dist.get_rank()\n"
+        "with open(os.path.join(sys.argv[3], f'rot_calls_rank{rank}.json'), 'w') as fh:\n"
+        "    json.dump(calls, fh)\n"
+    )
+    env = os.environ.copy()
+    env["PYTHONPATH"] = (
+        str(REPO_ROOT) + os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else str(REPO_ROOT)
+    )
+    env["OMP_NUM_THREADS"] = "1"
+    env["TORCHNEP_STREAM_THRESHOLD"] = str(2**40)
+    if os.environ.get("TORCH_EXTENSIONS_DIR"):
+        env["TORCH_EXTENSIONS_DIR"] = os.environ["TORCH_EXTENSIONS_DIR"]
+    completed = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "torch.distributed.run",
+            "--nnodes=1",
+            "--node_rank=0",
+            "--nproc_per_node=2",
+            "--master_addr=127.0.0.1",
+            f"--master_port={_find_free_port()}",
+            str(driver),
+            str(ddp_cfg),
+            str(train16_xyz),
+            str(ddp_out),
+        ],
+        cwd=tmp_path,
+        env=env,
+        text=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        timeout=120,
+    )
+    assert completed.returncode == 0, completed.stdout
+    assert "SO(3) rotation whitelist: 3 frames (2/rank, lambda=10, deadzone=0.05 meV/atom, every=2)" in completed.stdout
+    assert not any(key in (ddp_out / "nep_final.txt").read_text() for key in SOC_TRAIN_KEYS)
+    for r in range(2):
+        rc = json.loads((ddp_out / f"rot_calls_rank{r}.json").read_text())
+        assert len(rc) == 4  # 2 epochs * ceil(4 / 2)
+        for ep in range(2):
+            assert sorted(i for c in rc[ep * 2 : (ep + 1) * 2] for i in c) == [0, 1]
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or spin_ops._extension() is None,
+    reason="CUDA + compiled extension required for 2-stage DDP CUDA graph test",
+)
+def test_ddp_cuda_graph_with_soc_rotation_every(tmp_path):
+    nproc = 2 if torch.cuda.device_count() >= 2 else 1
+    rng = np.random.default_rng(909)
+    train_frames = [_isotropic_cubic_frame(rng, noise_e=1e-3, noise_f=1e-2, noise_mf=1e-2) for _ in range(64 * nproc)]
+    wl_frames = [_isotropic_cubic_frame(rng, with_labels=False) for _ in range(5)]
+    train_xyz = tmp_path / "train_graph.xyz"
+    wl_xyz = tmp_path / "wl_graph.xyz"
+    _write_xyz(train_xyz, train_frames)
+    _write_xyz(wl_xyz, wl_frames)
+
+    cfg_path = tmp_path / "nep_graph.in"
+    cfg_path.write_text(
+        "model nep_spin\nversion 4\ntype 2 Fe Ni\n"
+        "cutoff 4.2 3.8\nn_max 2 2\nbasis_size 6 6\nl_max 2 2 1\n"
+        "spin_cutoff 4.0\nspin_n_max 2\nspin_basis_size 6\nspin_l_max 2\n"
+        "spin_order 2\nspin_soc 1\nneuron 8\n"
+        "lambda_e 1.0\nlambda_f 1.0\nlambda_v 0.0\nlambda_m 1.0\nlambda_tau 0.0\n"
+        "soc_init_scale 0.05\nsoc_qscaler_cap 1\nweight_decay_soc 0.05\n"
+        f"lambda_soc_rotation 10.0\nsoc_deadzone_mev 0.05\nsoc_rotation_file {wl_xyz}\n"
+        "soc_rotation_every 2\n"
+        "lr 1e-3\nbatch 2\nepoch 2\n"
+    )
+
+    out_graph = tmp_path / "out_graph"
+    out_eager = tmp_path / "out_eager"
+    driver = tmp_path / "run_ddp_graph.py"
+    driver.write_text(
+        "import json, os, sys\n"
+        "import torch\n"
+        "import torch.distributed as dist\n"
+        "import torchnep.train_sharded as ts\n"
+        "from torchnep.cuda_step_graph import SpinStepGraph\n"
+        "stats = {'run_ddp': 0, 'replayed': 0, 'capturing_in_allreduce': 0, 'rot_calls': 0, 'capturing_in_rot': 0}\n"
+        "orig_run_ddp = SpinStepGraph.run_ddp\n"
+        "def wrapped_run_ddp(self, payload, global_counts_row, fwd_bwd_step, allreduce_fn, opt_step, *, from_gpu_indices=False):\n"
+        "    stats['run_ddp'] += 1\n"
+        "    def wrapped_allreduce():\n"
+        "        if torch.cuda.is_current_stream_capturing():\n"
+        "            stats['capturing_in_allreduce'] += 1\n"
+        "        return allreduce_fn()\n"
+        "    out = orig_run_ddp(self, payload, global_counts_row, fwd_bwd_step, wrapped_allreduce, opt_step, from_gpu_indices=from_gpu_indices)\n"
+        "    stats['replayed'] = max(stats['replayed'], self.replayed)\n"
+        "    return out\n"
+        "SpinStepGraph.run_ddp = wrapped_run_ddp\n"
+        "orig_hinge = ts._soc_rotation_hinge_loss\n"
+        "def wrapped_hinge(raw_model, rot_store, indices, **kwargs):\n"
+        "    stats['rot_calls'] += 1\n"
+        "    if torch.cuda.is_current_stream_capturing():\n"
+        "        stats['capturing_in_rot'] += 1\n"
+        "    return orig_hinge(raw_model, rot_store, indices, **kwargs)\n"
+        "ts._soc_rotation_hinge_loss = wrapped_hinge\n"
+        "ts.train_nep_sharded(\n"
+        "    sys.argv[1], sys.argv[2], output_dir=sys.argv[3],\n"
+        "    precision='float64', use_compile=True, restart=False, prediction_interval=1000,\n"
+        "    checkpoint_interval=1000, run_seed=19,\n"
+        ")\n"
+        "rank = dist.get_rank()\n"
+        "with open(os.path.join(sys.argv[3], f'graph_stats_rank{rank}.json'), 'w') as fh:\n"
+        "    json.dump(stats, fh)\n"
+        "SpinStepGraph.for_epoch = classmethod(lambda cls, *a, **kw: None)\n"
+        "ts.train_nep_sharded(\n"
+        "    sys.argv[1], sys.argv[2], output_dir=sys.argv[4],\n"
+        "    precision='float64', use_compile=True, restart=False, prediction_interval=1000,\n"
+        "    checkpoint_interval=1000, run_seed=19,\n"
+        ")\n"
+    )
+    env = os.environ.copy()
+    env["PYTHONPATH"] = (
+        str(REPO_ROOT) + os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else str(REPO_ROOT)
+    )
+    env["OMP_NUM_THREADS"] = "1"
+    env["TORCHNEP_STREAM_THRESHOLD"] = str(2**40)
+    if os.environ.get("TORCH_EXTENSIONS_DIR"):
+        env["TORCH_EXTENSIONS_DIR"] = os.environ["TORCH_EXTENSIONS_DIR"]
+    completed = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "torch.distributed.run",
+            "--nnodes=1",
+            "--node_rank=0",
+            f"--nproc_per_node={nproc}",
+            "--master_addr=127.0.0.1",
+            f"--master_port={_find_free_port()}",
+            str(driver),
+            str(cfg_path),
+            str(train_xyz),
+            str(out_graph),
+            str(out_eager),
+        ],
+        cwd=tmp_path,
+        env=env,
+        text=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        timeout=300,
+    )
+    assert completed.returncode == 0, completed.stdout
+
+    for r in range(nproc):
+        gs = json.loads((out_graph / f"graph_stats_rank{r}.json").read_text())
+        assert gs["run_ddp"] == 64  # 2 epochs * 32 steps
+        assert gs["replayed"] >= 60
+        assert gs["capturing_in_allreduce"] == 0
+        assert gs["capturing_in_rot"] == 0
+        assert gs["rot_calls"] == 32  # 2 epochs * ceil(32 / 2)
+
+    txt_graph = (out_graph / "nep_final.txt").read_text()
+    for key in SOC_TRAIN_KEYS:
+        assert key not in txt_graph
+    _, blocks_g, _ = spin_schema.read_nep_model(str(out_graph / "nep_final.txt"))
+    _, blocks_e, _ = spin_schema.read_nep_model(str(out_eager / "nep_final.txt"))
+    for k in blocks_g:
+        np.testing.assert_allclose(blocks_g[k], blocks_e[k], rtol=1e-5, atol=1e-6)
+    loss_g = np.loadtxt(out_graph / "loss.out")
+    loss_e = np.loadtxt(out_eager / "loss.out")
+    np.testing.assert_allclose(loss_g, loss_e, rtol=1e-5, atol=1e-6)

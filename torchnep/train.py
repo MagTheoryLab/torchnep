@@ -48,7 +48,7 @@ from torch.optim.swa_utils import AveragedModel
 from .model import NEPModel, slim_model, gpumd_init_parameters
 from .virial import virial_for_loss, virial_for_stress
 from .data import (read_xyz, parse_nep_in, valid_split_indices, grouped_validation_indices,
-                   stratified_split_indices, build_neighbor_list_np)
+                   stratified_split_indices, build_neighbor_list_np, validate_soc_rotation_every)
 from . import ops
 from . import __version__
 from .predict import predict_from_store
@@ -248,6 +248,8 @@ def format_config_summary(config: dict) -> List[str]:
                      f"{config['soc_deadzone_mev']}")
         lines.append(f"  {tag('soc_rotation_file'):10}  soc_rotation_file "
                      f"{config['soc_rotation_file']}")
+        lines.append(f"  {tag('soc_rotation_every'):10}  soc_rotation_every "
+                     f"{config.get('soc_rotation_every', 1)}")
     if config.get("stage2"):
         lines.append("")
         lines.append("Training schedule (Stage 2)")
@@ -1407,6 +1409,7 @@ def load_soc_rotation_dataset(config, energy_key="energy", config_file=None):
     weight = float(config.get("lambda_soc_rotation", 0.0))
     if not math.isfinite(weight) or weight < 0.0:
         raise ValueError("lambda_soc_rotation must be finite and non-negative")
+    validate_soc_rotation_every(config.get("soc_rotation_every", 1))
     if weight == 0.0:
         return []
     if not config.get("spin_mode", 0) or config.get("spin_soc", 0) != 1:
@@ -2858,6 +2861,7 @@ def train_nep(
         config, response_frames, valid_response_frames, valid_frames is not None, _log)
     soc_rot_weight = float(config.get("lambda_soc_rotation", 0.0))
     soc_deadzone_ev = float(config.get("soc_deadzone_mev", 0.2)) * 1e-3
+    soc_rot_every = validate_soc_rotation_every(config.get("soc_rotation_every", 1))
     soc_rotation_frames = load_soc_rotation_dataset(
         config, energy_key=energy_key, config_file=config_file)
 
@@ -2932,7 +2936,8 @@ def train_nep(
     del soc_rot_structures
     if soc_rot_store is not None:
         _log(f"  SO(3) rotation whitelist: {soc_rot_store.n} frames "
-             f"(lambda={soc_rot_weight:g}, deadzone={config['soc_deadzone_mev']:g} meV/atom)")
+             f"(lambda={soc_rot_weight:g}, deadzone={config['soc_deadzone_mev']:g} meV/atom, "
+             f"every={soc_rot_every})")
     if dev.type == "cuda":
         torch.cuda.synchronize()
     _log(f"  data store ready: dataset in host memory, batches streamed "
@@ -3234,6 +3239,8 @@ def train_nep(
     if soc_rot_weight > 0.0:
         cur_loss_weights["lambda_soc_rotation"] = soc_rot_weight
         cur_loss_weights["soc_deadzone_mev"] = config["soc_deadzone_mev"]
+        if soc_rot_every != 1:
+            cur_loss_weights["soc_rotation_every"] = soc_rot_every
 
     # resume_ckpt / ckpt_path were resolved before data loading (the seed
     # peek); here the full training state is actually restored.
@@ -3564,8 +3571,9 @@ def train_nep(
             else:
                 response_batches = []
             if soc_rot_store is not None:
+                n_rot_steps = (len(batch_indices) + soc_rot_every - 1) // soc_rot_every
                 rot_step_batches = _soc_rotation_step_indices(
-                    soc_rot_store.n, len(batch_indices), seed=run_seed + epoch)
+                    soc_rot_store.n, n_rot_steps, seed=run_seed + epoch)
             else:
                 rot_step_batches = []
             _tp = [0.0, 0.0]
@@ -3648,8 +3656,9 @@ def train_nep(
                             * curve_loss
                         )
 
-                if soc_rot_store is not None:
-                    rot_indices = rot_step_batches[batch_index]
+                if soc_rot_store is not None and (batch_index % soc_rot_every == 0):
+                    rot_step = batch_index // soc_rot_every
+                    rot_indices = rot_step_batches[rot_step]
                     rot_gen = torch.Generator()
                     rot_gen.manual_seed(run_seed + epoch * 1_000_003 + batch_index * 1009)
                     rot_loss = _soc_rotation_hinge_loss(

@@ -376,6 +376,35 @@ def _parse_comment(comment: str, natoms: int, energy_key: str = "energy", *, spi
     return frame
 
 
+_INT_TOKEN_RE = re.compile(r"^[+-]?[0-9]+$")
+
+
+def validate_soc_rotation_every(value) -> int:
+    """Validate ``soc_rotation_every`` as a positive integer (>= 1)."""
+    if isinstance(value, bool):
+        raise ValueError(
+            f"soc_rotation_every must be a positive integer (>= 1), got {value!r}"
+        )
+    if isinstance(value, (int, np.integer)):
+        interval = int(value)
+    elif isinstance(value, str):
+        token = value.strip()
+        if not _INT_TOKEN_RE.fullmatch(token):
+            raise ValueError(
+                f"soc_rotation_every must be a positive integer (>= 1), got {value!r}"
+            )
+        interval = int(token)
+    else:
+        raise ValueError(
+            f"soc_rotation_every must be a positive integer (>= 1), got {value!r}"
+        )
+    if interval < 1:
+        raise ValueError(
+            f"soc_rotation_every must be a positive integer (>= 1), got {interval}"
+        )
+    return interval
+
+
 def parse_nep_in(filename: str) -> Dict:
     """Parse nep.in parameter file.
 
@@ -404,6 +433,7 @@ def parse_nep_in(filename: str) -> Dict:
             if key in (
                 "soc_init_scale", "soc_qscaler_cap", "weight_decay_soc",
                 "lambda_soc_rotation", "soc_deadzone_mev", "soc_rotation_file",
+                "soc_rotation_every",
             ) and key in params:
                 raise ValueError(f"duplicate training input: {key}")
 
@@ -549,6 +579,10 @@ def parse_nep_in(filename: str) -> Dict:
                 if not raw:
                     raise ValueError("soc_rotation_file requires a non-empty path")
                 params["soc_rotation_file"] = raw
+            elif key == "soc_rotation_every":
+                if len(parts) != 2:
+                    raise ValueError("soc_rotation_every requires one positive integer")
+                params["soc_rotation_every"] = validate_soc_rotation_every(parts[1])
             elif key == "batch":
                 params["batch_size"] = int(parts[1])
             elif key == "eval_batch":
@@ -658,6 +692,7 @@ def parse_nep_in(filename: str) -> Dict:
     params.setdefault("lambda_soc_rotation", 0.0)
     params.setdefault("soc_deadzone_mev", 0.2)
     params.setdefault("soc_rotation_file", "")
+    params.setdefault("soc_rotation_every", 1)
     params.setdefault("stage2", False)
 
     params["_explicit"] = explicit
@@ -669,6 +704,7 @@ def parse_nep_in(filename: str) -> Dict:
         or params["lambda_soc_rotation"] > 0.0
         or bool(params["soc_rotation_file"])
         or ("soc_deadzone_mev" in explicit and params["soc_deadzone_mev"] != 0.2)
+        or ("soc_rotation_every" in explicit and params["soc_rotation_every"] != 1)
     )
     if has_soc_option and (not params["spin_mode"] or params.get("spin_soc", 0) != 1):
         raise ValueError("SOC regularization options require model nep_spin with spin_soc 1")
