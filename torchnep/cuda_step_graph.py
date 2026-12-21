@@ -1,4 +1,4 @@
-"""Replay analytical spin batches with fixed CUDA addresses and isolated padding."""
+"""Replay analytical NEP and spin batches with fixed CUDA addresses and isolated padding."""
 
 from contextlib import contextmanager
 from copy import copy
@@ -9,8 +9,18 @@ import torch
 
 
 class SpinStepGraph:
+    @staticmethod
+    def _batch_totals(store, indices):
+        counts = (store._nat, store._nrad, store._nang)
+        if store._nspin is not None:
+            counts += (store._nspin,)
+        starts = np.cumsum([0] + [len(batch) for batch in indices[:-1]])
+        order = np.concatenate(indices)
+        return [np.add.reduceat(axis[order], starts) for axis in counts]
+
     @classmethod
-    def for_epoch(cls, store, indices, cutoff, *, headroom=0.0, allow_partial=False):
+    def for_epoch(cls, store, indices, cutoff, *, headroom=0.0, allow_partial=False,
+                  compact=False):
         if len(indices) < 32 or store.contrast_specs is not None:
             return None
         if not allow_partial:
@@ -22,13 +32,20 @@ class SpinStepGraph:
         # A zero-edge batch can disconnect parameters from the loss. Turning
         # a missing gradient into a zero gradient would change the Adam step.
         # Avoid padding highly disparate cell sizes up to the largest batch.
-        counts = (store._nat, store._nrad, store._nang, store._nspin)
-        starts = np.cumsum([0] + [len(batch) for batch in indices[:-1]])
-        order = np.concatenate(indices)
-        totals = [np.add.reduceat(axis[order], starts) for axis in counts]
-        if any(axis.min() == 0 or axis.max() > 1.5 * axis.mean() for axis in totals):
+        totals = cls._batch_totals(store, indices)
+        if any(axis.min() == 0 or axis.max() > 2 * axis.mean() for axis in totals):
             return None
-        return cls(store, totals, max(map(len, indices)), cutoff, headroom=headroom)
+        wide = any(axis.max() > 1.5 * axis.mean() for axis in totals)
+        if wide and not compact:
+            return None
+        graph = cls(store, totals, max(map(len, indices)), cutoff, headroom=headroom)
+        if compact:
+            graph._cache_compact(totals)
+        # A rare large batch need not force the entire epoch into eager mode.
+        if wide and graph.compact is None:
+            return None
+        graph.reusable = not wide
+        return graph
 
     def __init__(self, store, totals, max_batch, spin_cutoff, *, headroom=0.0):
         self.store = store
@@ -51,6 +68,8 @@ class SpinStepGraph:
             "has_tau": getattr(store, "n_tau", 0) > 0,
         }
         self.buffers = {}
+        self.reusable = True
+        self.compact = None
         self.static = None
         self.static_cg = None
         self.graph = None
@@ -76,23 +95,45 @@ class SpinStepGraph:
         self.radii = dict(rad=store._rc_r, ang=store._rc_a, spin=spin_cutoff)
 
     def fits(self, store, indices):
-        """Return True if every batch in ``indices`` fits inside this graph's capacities."""
-        if store is not self.store or not indices or store.contrast_specs is not None:
+        """Return True if this graph can be reused for all batches in the new epoch."""
+        if not self.reusable or store is not self.store or not indices or store.contrast_specs is not None:
             return False
         if max(map(len, indices)) + 1 > self.structures:
             return False
-        counts = (store._nat, store._nrad, store._nang, store._nspin)
-        starts = np.cumsum([0] + [len(batch) for batch in indices[:-1]])
-        order = np.concatenate(indices)
-        totals = [np.add.reduceat(axis[order], starts) for axis in counts]
+        totals = self._batch_totals(store, indices)
         if any(axis.min() == 0 for axis in totals):
             return False
-        return (int(totals[0].max()) + 1 <= self.atoms
-                and int(totals[1].max()) <= self.edges["rad"]
-                and int(totals[2].max()) <= self.edges["ang"]
-                and int(totals[3].max()) <= self.edges["spin"])
+        return bool(self._fits_mask(totals).all())
+
+    def _fits_mask(self, totals):
+        mask = totals[0] < self.atoms  # Reserve one masked atom for padding.
+        for counts, capacity in zip(totals[1:], self.edges.values()):
+            mask &= counts <= capacity
+        return mask
+
+    def _cache_compact(self, totals):
+        """Keep a second shape for typical batches without reordering SGD."""
+        # Use the 80th percentile of each capacity, rounded up to a real count.
+        k = ceil(0.8 * (len(totals[0]) - 1))
+        limits = np.partition(totals, k, axis=1)[:, k]
+        small = SpinStepGraph(self.store, limits, self.structures - 1, self.radii["spin"])
+        if sum(small.edges.values()) > 0.9 * sum(self.edges.values()):
+            return
+        free, _ = torch.cuda.mem_get_info(self.store.device)
+        if free > 2 * torch.cuda.max_memory_allocated(self.store.device):
+            self.compact = small
+
+    def batch_graphs(self, indices):
+        if self.compact is None:
+            return [self] * len(indices)
+        mask = self.compact._fits_mask(self._batch_totals(self.store, indices))
+        return [self.compact if fits else self for fits in mask]
 
     def configure_radial(self, model, backend, derivative):
+        if not model.spin_mode:
+            return
+        if self.compact is not None:
+            self.compact.configure_radial(model, backend, derivative)
         from . import pair_contraction, structural_angular
         self.direct_radial = (
             self.share_radial and derivative and backend == "mulsum"
@@ -150,7 +191,7 @@ class SpinStepGraph:
         dev = self.store.device
         dt = self.store.dtype
         S, A = self.structures, self.atoms
-        Er, Ea, Es = self.edges["rad"], self.edges["ang"], self.edges["spin"]
+        Er, Ea = self.edges["rad"], self.edges["ang"]
         static = {
             "atom_types": torch.empty(A, dtype=torch.int64, device=dev),
             "struct_idx": torch.empty(A, dtype=torch.int64, device=dev),
@@ -170,20 +211,24 @@ class SpinStepGraph:
             "virial": torch.empty((S, 9), dtype=dt, device=dev),
             "virial_mask": torch.empty(S, dtype=torch.bool, device=dev),
             "volumes": torch.empty(S, dtype=dt, device=dev),
-            "spins": torch.empty((A, 3), dtype=dt, device=dev),
-            "spin_tangent": torch.empty((A, 3), dtype=dt, device=dev),
-            "mforces": torch.empty((A, 3), dtype=dt, device=dev),
-            "mforce_mask": torch.empty(A, dtype=torch.bool, device=dev),
-            "tau": torch.empty((A, 3), dtype=dt, device=dev),
-            "tau_mask": torch.empty(A, dtype=torch.bool, device=dev),
-            "response_group_ids": torch.empty(S, dtype=torch.int64, device=dev),
         }
+        if self.store.has_spin:
+            static.update({
+                "spins": torch.empty((A, 3), dtype=dt, device=dev),
+                "spin_tangent": torch.empty((A, 3), dtype=dt, device=dev),
+                "mforces": torch.empty((A, 3), dtype=dt, device=dev),
+                "mforce_mask": torch.empty(A, dtype=torch.bool, device=dev),
+                "tau": torch.empty((A, 3), dtype=dt, device=dev),
+                "tau_mask": torch.empty(A, dtype=torch.bool, device=dev),
+                "response_group_ids": torch.empty(S, dtype=torch.int64, device=dev),
+            })
         if self.store._energy_residual_t is not None:
             static["energy_residual"] = torch.empty(S, dtype=dt, device=dev)
         if self.shared_edges:
             for prefix in ("pair_i_", "pair_j_", "rij_"):
                 static[prefix + "spin"] = static[prefix + "rad"]
-        else:
+        elif self.store.has_spin:
+            Es = self.edges["spin"]
             static["pair_i_spin"] = torch.empty(Es, dtype=torch.int64, device=dev)
             static["pair_j_spin"] = torch.empty(Es, dtype=torch.int64, device=dev)
             static["rij_spin"] = torch.empty((Es, 3), dtype=dt, device=dev)

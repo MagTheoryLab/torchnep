@@ -685,6 +685,7 @@ class NEPModel(nn.Module):
             # Analytical forces: fully differentiable through c2/c3 and NN
             # weights (Fp). No create_graph=True needed — chain rule is
             # computed explicitly.
+            from . import structural_angular
             forces, virial = ops.compute_analytical_forces(
                 Fp, batch["atom_types"], N,
                 self.c_param_2, self.c_param_3,
@@ -705,6 +706,9 @@ class NEPModel(nn.Module):
                 has_q_123=self.has_q_123, has_q_233=self.has_q_233,
                 has_q_134=self.has_q_134,
                 g_extra_ang=g_zbl,
+                fused_angular=(batch.get("_fixed_spin_graph", False)
+                               and structural_angular.supported(batch, self.l_max_3b, self.n_max_angular)),
+                ordered_centers=batch.get("_ordered_centers", False),
             )
         return Ei, forces, virial
 

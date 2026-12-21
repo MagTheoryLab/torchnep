@@ -199,3 +199,45 @@ def test_parallel_frozen_sums_and_serial_retry(monkeypatch, oom):
             evaluate(batch, total)
     assert total.item() == sum(range(35))
     assert len(side_calls) == (3 if oom else 17)
+
+
+def test_ordinary_graph_tracks_only_structural_edges():
+    from torchnep.train import StreamDataStore
+
+    config, frame = _spin_frame()
+    config["spin_mode"] = 0
+    frames = [dict(frame, energy=0., forces=np.ones((2, 3)))] * 65
+    store = StreamDataStore(frames, torch.device("cpu"), torch.float64, config)
+    batches = [list(range(i, min(i + 2, 65))) for i in range(0, 65, 2)]
+    graph = SpinStepGraph.for_epoch(store, batches, 4.)
+    assert graph.fits(store, batches)
+    assert set(graph.edges) == {"rad", "ang"}
+    graph._init_gpu_static()
+    assert "spins" not in graph.static
+    assert graph.static["forces"].shape == (graph.atoms, 3)
+    assert not graph.fits(store, [[0, 1, 2]])
+
+
+def test_compact_graph_routes_shuffled_batches_without_overflow(monkeypatch):
+    counts = np.full(40, 1024)
+    store = SimpleNamespace(n=40, n_energy=40, n_forces=0, n_virial=0, n_mforces=0,
+                            n_tau=0, contrast_specs=None,
+                            _nat=np.full(40, 31), _nrad=counts, _nang=counts.copy(),
+                            _nspin=counts.copy(), _rc_r=4., _rc_a=3., device="cuda")
+    store._nat[1] = 32
+    store._nrad[2] = store._nang[3] = store._nspin[4] = 1280
+    indices = [[i] for i in range(40)]
+    store._nspin[4] = 1792
+    assert SpinStepGraph.for_epoch(store, indices, 4.) is None
+    monkeypatch.setattr(torch.cuda, "max_memory_allocated", lambda dev: 100)
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda dev: (100, 1000))
+    assert SpinStepGraph.for_epoch(store, indices, 4., compact=True) is None
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda dev: (900, 1000))
+    graph = SpinStepGraph.for_epoch(store, indices, 4., compact=True)
+    assert not graph.fits(store, indices)
+    small = graph.compact
+    assert small is not None
+    assert graph.batch_graphs([[4], [0], [1], [3], [5], [2]]) == [
+        graph, small, graph, graph, small, graph]
+    store._nspin[4] = 4096
+    assert SpinStepGraph.for_epoch(store, indices, 4., compact=True) is None

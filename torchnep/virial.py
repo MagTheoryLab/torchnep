@@ -17,7 +17,10 @@ VIRIAL6_INDICES = (0, 4, 8, 1, 5, 6)
 
 def virial_for_loss(virial: torch.Tensor, spin_mode: int) -> torch.Tensor:
     """Compare all nine Spin components and the ordinary NEP six-vector."""
-    return virial if spin_mode == 1 else virial[..., VIRIAL6_INDICES]
+    if spin_mode == 1:
+        return virial
+    # Tuple indexing would upload a CPU index tensor during CUDA graph capture.
+    return torch.stack([virial[..., k] for k in VIRIAL6_INDICES], dim=-1)
 
 
 def virial_for_stress(diff: torch.Tensor, spin_mode: int) -> torch.Tensor:

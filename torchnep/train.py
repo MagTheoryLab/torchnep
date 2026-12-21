@@ -293,25 +293,15 @@ def resolve_training_spin_walls(config, frames, log, *, reduce_device=None, sign
 
 
 # ---------------------------------------------------------------------------
-# Data store — host-resident, batches streamed to the device
+# Data store — GPU-resident gather or host streaming
 # ---------------------------------------------------------------------------
 
 class StreamDataStore:
-    """The training data store: host-resident, GPU memory scales with batch
-    size only.
+    """Keep host arrays and optionally mirror the dataset on CUDA.
 
-    Every per-structure array stays in host memory. ``collate(indices)``
-    assembles the requested frames on the CPU, copies just that batch to the
-    device (via a pinned staging copy so the H2D transfer is async), and
-    computes the Chebyshev/angular basis for the batch on the fly. The
-    background-prefetch iteration in ``iter_collated`` plus the pinned async
-    copies hide the streaming work behind the device compute — benchmarks
-    across 1-16 element types showed speed parity with a fully preloaded
-    GPU store (which this class replaced) at ~10-15x less GPU memory, so
-    streaming is the only data path.
-
-    The per-batch basis is chunking-invariant per-pair elementwise math, so
-    every batch is bit-identical no matter how the dataset is batched.
+    Resident shards gather directly into batch or CUDA graph buffers.
+    Otherwise collate on the host and stream batches to the device.
+    Both paths compute the basis from the gathered edges.
     """
 
     def __init__(self, structures: List[Dict], device: torch.device,
@@ -343,9 +333,10 @@ class StreamDataStore:
         self.contrast_specs = ([s.get("contrast_spec") for s in structures]
                                if any("contrast_spec" in s for s in structures) else None)
         # Normal small-cell lists are center ordered; external or image-major lists may be unsorted.
-        self.ordered_centers = self.has_spin and device.type == "cuda" and all(
+        edge_keys = ("pair_i_ang", "pair_i_rad") + (("pair_i_spin",) if self.has_spin else ())
+        self.ordered_centers = device.type == "cuda" and all(
             np.all(frame[key][1:] >= frame[key][:-1])
-            for frame in structures for key in ("pair_i_spin", "pair_i_ang", "pair_i_rad"))
+            for frame in structures for key in edge_keys)
         self._nat = np.asarray(self.natoms, dtype=np.int64)
         self._nrad = np.asarray([len(s["pair_i_rad"]) for s in structures],
                                 dtype=np.int64)
@@ -2940,8 +2931,8 @@ def train_nep(
              f"every={soc_rot_every})")
     if dev.type == "cuda":
         torch.cuda.synchronize()
-    _log(f"  data store ready: dataset in host memory, batches streamed "
-         f"to {dev} ({time.time() - t0:.1f}s)")
+    placement = "resident on" if data_store._gpu_resident else "streamed to"
+    _log(f"  data store ready: {placement} {dev} ({time.time() - t0:.1f}s)")
     _log(f"  coverage: {data_store.n_energy} E / "
          f"{data_store.n_forces} F / {data_store.n_virial} V"
          + (f" / {data_store.n_mforces} M / {data_store.n_tau} T"
@@ -3446,7 +3437,8 @@ def train_nep(
     # without ZBL, Stage 1 & Stage 2 when response batches are not active).
     nframes = data_store.n
     capture_updates = (
-        compile_on and raw_model.spin_mode and async_guard and not use_autograd_forces
+        compile_on and (raw_model.spin_mode or data_store._gpu_resident)
+        and async_guard and not use_autograd_forces
         and torch.version.hip is None and not raw_model.spin_has_typewise_cutoff
         and soc_rot_store is None
         and nframes >= 32 * min(batch_size, eval_batch_size))
@@ -3596,7 +3588,8 @@ def train_nep(
                 else:
                     from .cuda_step_graph import SpinStepGraph
                     graph = SpinStepGraph.for_epoch(
-                        data_store, batch_indices, raw_model.spin_cutoff[0], headroom=0.05)
+                        data_store, batch_indices, raw_model.spin_cutoff[0], headroom=0.05,
+                        compact=data_store._gpu_resident and fused_opt is not None)
                     if graph is not None:
                         graph.configure_radial(raw_model, train_backend, has_forces or has_virial)
             # An eager epoch releases the gradients referenced by the previous graph.
@@ -3730,8 +3723,9 @@ def train_nep(
             try:
                 with stream_scope:
                     if graph is not None and getattr(data_store, "_gpu_resident", False):
+                        graphs = graph.batch_graphs(batch_indices)
                         for batch_index, idx in enumerate(batch_indices):
-                            graph.run_gpu(idx, step)
+                            graphs[batch_index].run_gpu(idx, step)
                             if do_swa:
                                 swa_model.update_parameters(raw_model)
                     else:
@@ -3751,7 +3745,10 @@ def train_nep(
             if fused_opt is not None:
                 fused_opt.sync_step_to_state()
             if graph is not None and _PROF:
-                _log(f"  [prof] replayed {graph.replayed}/{graph.steps} CUDA training steps")
+                for active in (graph, graph.compact):
+                    if active is not None:
+                        _log(f"  [prof] replayed {active.replayed}/{active.steps} "
+                             f"CUDA training steps ({active.atoms} atoms)")
 
             if _PROF:
                 if dev.type == "cuda":

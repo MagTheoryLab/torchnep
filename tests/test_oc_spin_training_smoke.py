@@ -136,8 +136,9 @@ def _mark_rotation_scan(path, group, repeat_single=False):
 
 @pytest.mark.skipif(not torch.cuda.is_available() or torch.version.hip is not None,
                     reason="requires NVIDIA CUDA graphs")
-@pytest.mark.parametrize("fallback", [True, False], ids=["eager_epoch", "scalar_lr_change"])
-def test_training_graph_recapture(tmp_path, monkeypatch, fallback):
+@pytest.mark.parametrize("fallback,spin", [(True, True), (False, True), (True, False)],
+                         ids=["eager_epoch", "scalar_lr_change", "ordinary_nep"])
+def test_training_graph_recapture(tmp_path, monkeypatch, fallback, spin):
     import importlib
     from torchnep import spin_ops
 
@@ -147,6 +148,10 @@ def test_training_graph_recapture(tmp_path, monkeypatch, fallback):
     monkeypatch.setenv("TORCHNEP_FUSED_OPT", "1" if fallback else "0")
     config, xyz, _ = _write_case(tmp_path)
     text = config.read_text().split("batch 1")[0] + "batch 2\neval_batch 8\nlr 0.001\n"
+    if not spin:
+        monkeypatch.setenv("TORCHNEP_GPU_RESIDENT", "1")
+        text = "".join(line for line in text.splitlines(True)
+                       if not line.startswith(("model ", "spin_", "lambda_m ", "lambda_tau ")))
     text += "epoch 3\n" if fallback else "epoch 2\nlr_scheduler step\nscheduler_patience 1\nscheduler_factor 0.5\n"
     config.write_text(text)
     lines = xyz.read_text().splitlines()[:5]
