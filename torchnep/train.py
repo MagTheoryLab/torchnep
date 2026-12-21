@@ -3592,11 +3592,10 @@ def train_nep(
                         compact=data_store._gpu_resident and fused_opt is not None)
                     if graph is not None:
                         graph.configure_radial(raw_model, train_backend, has_forces or has_virial)
-            # An eager epoch releases the gradients referenced by the previous graph.
             cached_train_graph = graph
             cached_train_key = train_key
             if fused_opt is not None:
-                fused_opt.prepare_epoch(allocate_grads=(graph is not None))
+                fused_opt.prepare_epoch()
             for store in (data_store, valid_store):
                 if store is not None:
                     store.eval_graph_stream = update_stream
@@ -3663,12 +3662,12 @@ def train_nep(
 
                 if fused_opt is not None:
                     if graph is not None:
-                        fused_opt.zero_grads()
+                        fused_opt.write_loss_grads(loss)
                     else:
                         optimizer.zero_grad(set_to_none=True)
-                    loss.backward()
+                        loss.backward()
                     static_metrics.copy_(metrics)
-                    fused_opt.step(n_bad_t, max_gn_t, use_flat_grad=False,
+                    fused_opt.step(n_bad_t, max_gn_t, use_flat_grad=graph is not None,
                                    acc_t=acc, metrics_t=static_metrics)
                     if do_swa and graph is None:
                         swa_model.update_parameters(raw_model)

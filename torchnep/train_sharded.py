@@ -1741,11 +1741,10 @@ def train_nep_sharded(
                 if int(can_graph_t.item()) == 0:
                     ddp_graph = None
 
-            # A fallback on any rank releases the captured gradient storage on all ranks.
             cached_ddp_graph = ddp_graph
             cached_ddp_key = ddp_key
             if fused_opt is not None:
-                fused_opt.prepare_epoch(allocate_grads=(ddp_graph is not None))
+                fused_opt.prepare_epoch()
 
             if ddp_graph is not None:
                 def _ddp_fwd_bwd(batch, cg):
@@ -1758,10 +1757,7 @@ def train_nep_sharded(
                         batch, result, raw_model.spin_mode, raw_model.spin_dof_type_active,
                         (cur_pref_e, cur_pref_f, cur_pref_v, cur_pref_m, cur_pref_tau),
                         has_forces, has_virial, has_mforces, has_tau, cg, world_size)
-                    fused_opt.zero_grads()
-                    loss.backward()
-                    del loss, result
-                    fused_opt.pack_grads()
+                    fused_opt.write_loss_grads(loss)
                     static_metrics.copy_(metrics)
 
                 def _ddp_allreduce():

@@ -30,6 +30,20 @@ def _skip_if_no_toolkit():
         pytest.skip("CUDA toolkit required")
 
 
+def test_write_loss_grads_overwrites_unused_and_strided_gradients():
+    a = torch.nn.Parameter(torch.ones(2, 3))
+    b = torch.nn.Parameter(torch.ones(2))
+    opt = torch.optim.Adam([a, b], amsgrad=True)
+    fused = spin_ops.FusedClipAMSGrad(opt, [a, b], 1.)
+    buf = fused.flat_grad
+    x = torch.arange(6.).view(3, 2)
+    fused.write_loss_grads((a.T * x).sum() + b.sum())
+    torch.testing.assert_close(buf, torch.cat((x.T.flatten(), b.detach())))
+    fused.write_loss_grads(a.square().sum())
+    torch.testing.assert_close(buf, torch.tensor([2.] * 6 + [0., 0.]))
+    assert fused.flat_grad is buf and a.grad is None and b.grad is None
+
+
 @pytest.mark.skipif(not CUDA_OK, reason="requires NVIDIA CUDA")
 @pytest.mark.parametrize("dtype", [torch.float64, torch.float32])
 @pytest.mark.parametrize("types,channels,basis", [(10, 5, 9), (16, 5, 11), (4, 40, 12), (4, 80, 12)])
@@ -153,13 +167,13 @@ def test_element_fit_arbitrary_shape(dtype, species, D, H):
 @pytest.mark.skipif(not CUDA_OK, reason="requires NVIDIA CUDA")
 @pytest.mark.parametrize("dtype", [torch.float64, torch.float32])
 @pytest.mark.parametrize("spin_soc", [True, False])
-@pytest.mark.parametrize("spin_n_max", [2, 4])
-def test_spin_descriptor_fused_coupling_and_density(dtype, spin_soc, spin_n_max):
+@pytest.mark.parametrize("spin_n_max,l_max,order,N", [(2, 2, 2, 96), (4, 2, 2, 96), (2, 4, 3, 519)])
+def test_spin_descriptor_fused_coupling_and_density(dtype, spin_soc, spin_n_max, l_max, order, N):
     _skip_if_no_toolkit()
     torch.manual_seed(7)
-    N, E, T = 96, 1200, 10
+    E, T = 1200, 10
     desc = magnetic_polynomial.MagneticPolynomialDescriptor(
-        spin_n_max=spin_n_max, spin_l_max=2, spin_order=2,
+        spin_n_max=spin_n_max, spin_l_max=l_max, spin_order=order,
         spin_soc=spin_soc, basis_size_radial=8, cutoff_radial=6.0, num_types=T,
     ).to(dtype=dtype, device="cuda")
 

@@ -237,6 +237,13 @@ class FusedClipAMSGrad:
             self.grad_ptrs, self.offsets, self.total_numel, self.dtype_code
         )
 
+    def write_loss_grads(self, loss: torch.Tensor) -> None:
+        """Overwrite the captured step's flat buffer without accumulating into .grad."""
+        grads = torch.autograd.grad(loss, self.params, allow_unused=True)
+        with torch.no_grad():
+            torch.cat([g.reshape(-1) if g is not None else p.new_zeros(p.numel())
+                       for p, g in zip(self.params, grads)], out=self.flat_grad)
+
     def pack_grads(self):
         self._refresh_grad_ptrs()
         _extension().fused_pack_grads(

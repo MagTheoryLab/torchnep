@@ -155,7 +155,7 @@ __global__ void spin_couple_gd_warp_kernel(
     const int32_t* __restrict__ gp_nbr,     // [K]
     const scalar_t* __restrict__ gp_coup,   // [K]
     scalar_t* __restrict__ gd,              // [N, C, G * P]
-    int64_t N, int C, int GP, int P, int M, int num_paths,
+    int64_t N, int C, int G, int P, int M, int num_paths,
     bool use_gt_smem, bool use_w_smem, bool use_phi_smem) {
   extern __shared__ unsigned char smem_raw[];
   constexpr int kWarps = 4;
@@ -196,8 +196,10 @@ __global__ void spin_couple_gd_warp_kernel(
     }
     if (use_gt_smem || use_phi_smem) __syncwarp();
 
-    scalar_t* gd_nc = gd + nc * GP;
-    for (int gp = lane; gp < GP; gp += 32) {
+    // Group the long p=0 rows in the same warp iteration, keeping CSR order within each row.
+    scalar_t* gd_nc = gd + nc * G * P;
+    for (int row = lane; row < G * P; row += 32) {
+      const int gp = (row % G) * P + row / G;
       scalar_t acc = scalar_t(0);
       const int t0 = __ldg(&gp_ptr[gp]);
       const int t1 = __ldg(&gp_ptr[gp + 1]);
@@ -209,6 +211,7 @@ __global__ void spin_couple_gd_warp_kernel(
       }
       gd_nc[gp] = acc;
     }
+    __syncwarp();
   }
 }
 
@@ -276,7 +279,7 @@ __global__ void spin_couple_gp_kernel(
 // ---------------------------------------------------------------------------
 // 5. ATOMIC-FREE Forward-backward parameter gradients: grad_weights & grad_cmix
 //    Grid = (n_tiles, C), Block = 128 (4 warps).
-//    Each warp streams over atoms n; each lane owns disjoint pid = lane, lane+32, ...
+//    Each warp streams over atoms n; each lane owns disjoint paths
 //    and accumulates in registers (when num_paths <= 64) or per-warp smem —
 //    ZERO shared-memory atomics (avoids Volta 64-bit smem CAS spin-loops!).
 // ---------------------------------------------------------------------------
@@ -318,9 +321,11 @@ __global__ __launch_bounds__(128, 6) void spin_couple_fwd_bwd_params_kernel(
   const bool reg_w = (num_paths <= 64);
   const bool reg_cm = (num_cw <= 32);
 
-  scalar_t rw0 = scalar_t(0), rw1 = scalar_t(0), rcm = scalar_t(0);
+  // High-order paths tend to be longer. Leave low orders for the partial warp.
+  const int last_path = num_paths - 1 - lane;
+  scalar_t rw[2] = {}, rcm = scalar_t(0);
   if (!reg_w) {
-    for (int pid = lane; pid < num_paths; pid += 32) my_gw[pid] = scalar_t(0);
+    for (int pid = last_path; pid >= 0; pid -= 32) my_gw[pid] = scalar_t(0);
   }
   if (!reg_cm) {
     for (int cw = lane; cw < num_cw; cw += 32) my_gcm[cw] = scalar_t(0);
@@ -345,46 +350,24 @@ __global__ __launch_bounds__(128, 6) void spin_couple_fwd_bwd_params_kernel(
       phi_n = sp;
     }
 
-    if (reg_w) {
-      if (lane < num_paths) {
-        const int t0 = path_ptr[lane];
-        const int t1 = path_ptr[lane + 1];
-        scalar_t acc = scalar_t(0);
-        for (int t = t0; t < t1; ++t) {
-          const int g = path_geom[t];
-          const int sp = path_spin[t];
-          const scalar_t base = path_nbr[t] ? dens_nc[g * P + sp]
-                                            : (dens_nc[g * P] * phi_n[sp]);
-          acc += gt_nc[path_out[t]] * path_coup[t] * base;
-        }
-        rw0 += acc;
+    for (int pid = last_path; pid >= 0; pid -= 32) {
+      const int t0 = path_ptr[pid];
+      const int t1 = path_ptr[pid + 1];
+      scalar_t acc = scalar_t(0);
+      for (int t = t0; t < t1; ++t) {
+        const int g = path_geom[t];
+        const int sp = path_spin[t];
+        const scalar_t base = path_nbr[t] ? dens_nc[g * P + sp]
+                                          : (dens_nc[g * P] * phi_n[sp]);
+        acc += gt_nc[path_out[t]] * path_coup[t] * base;
       }
-      const int p1 = lane + 32;
-      if (p1 < num_paths) {
-        const int t0 = path_ptr[p1];
-        const int t1 = path_ptr[p1 + 1];
-        scalar_t acc = scalar_t(0);
-        for (int t = t0; t < t1; ++t) {
-          const int g = path_geom[t];
-          const int sp = path_spin[t];
-          const scalar_t base = path_nbr[t] ? dens_nc[g * P + sp]
-                                            : (dens_nc[g * P] * phi_n[sp]);
-          acc += gt_nc[path_out[t]] * path_coup[t] * base;
+      if (reg_w) {
+        if (pid == last_path) {
+          rw[0] += acc;
+        } else {
+          rw[1] += acc;
         }
-        rw1 += acc;
-      }
-    } else {
-      for (int pid = lane; pid < num_paths; pid += 32) {
-        const int t0 = path_ptr[pid];
-        const int t1 = path_ptr[pid + 1];
-        scalar_t acc = scalar_t(0);
-        for (int t = t0; t < t1; ++t) {
-          const int g = path_geom[t];
-          const int sp = path_spin[t];
-          const scalar_t base = path_nbr[t] ? dens_nc[g * P + sp]
-                                            : (dens_nc[g * P] * phi_n[sp]);
-          acc += gt_nc[path_out[t]] * path_coup[t] * base;
-        }
+      } else {
         my_gw[pid] += acc;
       }
     }
@@ -410,11 +393,12 @@ __global__ __launch_bounds__(128, 6) void spin_couple_fwd_bwd_params_kernel(
         my_gcm[cw] += acc;
       }
     }
+    __syncwarp();
   }
 
   if (reg_w) {
-    if (lane < num_paths) my_gw[lane] = rw0;
-    if (lane + 32 < num_paths) my_gw[lane + 32] = rw1;
+    if (last_path >= 0) my_gw[last_path] = rw[0];
+    if (last_path >= 32) my_gw[last_path - 32] = rw[1];
   }
   if (reg_cm) {
     if (lane < num_cw) my_gcm[lane] = rcm;
@@ -526,9 +510,11 @@ __global__ __launch_bounds__(128, 6) void spin_couple_pull_bwd_fused_kernel(
   const bool reg_w = (num_paths <= 64);
   const bool reg_cm = (num_cw <= 32);
 
-  scalar_t rw0 = scalar_t(0), rw1 = scalar_t(0), rcm = scalar_t(0);
+  // High-order paths tend to be longer. Leave low orders for the partial warp.
+  const int last_path = num_paths - 1 - lane;
+  scalar_t rw[2] = {}, rcm = scalar_t(0);
   if (!reg_w) {
-    for (int pid = lane; pid < num_paths; pid += 32) my_gw[pid] = scalar_t(0);
+    for (int pid = last_path; pid >= 0; pid -= 32) my_gw[pid] = scalar_t(0);
   }
   if (!reg_cm) {
     for (int cw = lane; cw < num_cw; cw += 32) my_gcm[cw] = scalar_t(0);
@@ -635,52 +621,26 @@ __global__ __launch_bounds__(128, 6) void spin_couple_pull_bwd_fused_kernel(
     }
 
     // Phase C: ATOMIC-FREE grad_weights & grad_cmix from hot smem!
-    if (reg_w) {
-      if (lane < num_paths) {
-        const int t0 = __ldg(&path_ptr[lane]);
-        const int t1 = __ldg(&path_ptr[lane + 1]);
-        scalar_t acc = scalar_t(0);
-        for (int t = t0; t < t1; ++t) {
-          const int g = __ldg(&path_geom[t]);
-          const int sp = __ldg(&path_spin[t]);
-          const scalar_t d0 = use_warp_cache ? dens0_ptr[g] : dens_nc[g * P];
-          const scalar_t u = __ldg(&path_nbr[t])
-                                 ? ggd_nc[g * P + sp]
-                                 : (ggd_nc[g * P] * phi_n[sp] + ggp_n[sp] * d0);
-          acc += u * __ldg(&path_coup[t]) * smem_gt[__ldg(&path_out[t])];
-        }
-        rw0 += acc;
+    for (int pid = last_path; pid >= 0; pid -= 32) {
+      const int t0 = __ldg(&path_ptr[pid]);
+      const int t1 = __ldg(&path_ptr[pid + 1]);
+      scalar_t acc = scalar_t(0);
+      for (int t = t0; t < t1; ++t) {
+        const int g = __ldg(&path_geom[t]);
+        const int sp = __ldg(&path_spin[t]);
+        const scalar_t d0 = use_warp_cache ? dens0_ptr[g] : dens_nc[g * P];
+        const scalar_t u = __ldg(&path_nbr[t])
+                               ? ggd_nc[g * P + sp]
+                               : (ggd_nc[g * P] * phi_n[sp] + ggp_n[sp] * d0);
+        acc += u * __ldg(&path_coup[t]) * smem_gt[__ldg(&path_out[t])];
       }
-      const int p1 = lane + 32;
-      if (p1 < num_paths) {
-        const int t0 = __ldg(&path_ptr[p1]);
-        const int t1 = __ldg(&path_ptr[p1 + 1]);
-        scalar_t acc = scalar_t(0);
-        for (int t = t0; t < t1; ++t) {
-          const int g = __ldg(&path_geom[t]);
-          const int sp = __ldg(&path_spin[t]);
-          const scalar_t d0 = use_warp_cache ? dens0_ptr[g] : dens_nc[g * P];
-          const scalar_t u = __ldg(&path_nbr[t])
-                                 ? ggd_nc[g * P + sp]
-                                 : (ggd_nc[g * P] * phi_n[sp] + ggp_n[sp] * d0);
-          acc += u * __ldg(&path_coup[t]) * smem_gt[__ldg(&path_out[t])];
+      if (reg_w) {
+        if (pid == last_path) {
+          rw[0] += acc;
+        } else {
+          rw[1] += acc;
         }
-        rw1 += acc;
-      }
-    } else {
-      for (int pid = lane; pid < num_paths; pid += 32) {
-        const int t0 = __ldg(&path_ptr[pid]);
-        const int t1 = __ldg(&path_ptr[pid + 1]);
-        scalar_t acc = scalar_t(0);
-        for (int t = t0; t < t1; ++t) {
-          const int g = __ldg(&path_geom[t]);
-          const int sp = __ldg(&path_spin[t]);
-          const scalar_t d0 = use_warp_cache ? dens0_ptr[g] : dens_nc[g * P];
-          const scalar_t u = __ldg(&path_nbr[t])
-                                 ? ggd_nc[g * P + sp]
-                                 : (ggd_nc[g * P] * phi_n[sp] + ggp_n[sp] * d0);
-          acc += u * __ldg(&path_coup[t]) * smem_gt[__ldg(&path_out[t])];
-        }
+      } else {
         my_gw[pid] += acc;
       }
     }
@@ -706,11 +666,12 @@ __global__ __launch_bounds__(128, 6) void spin_couple_pull_bwd_fused_kernel(
         my_gcm[cw] += acc;
       }
     }
+    __syncwarp();
   }
 
   if (reg_w) {
-    if (lane < num_paths) my_gw[lane] = rw0;
-    if (lane + 32 < num_paths) my_gw[lane + 32] = rw1;
+    if (last_path >= 0) my_gw[last_path] = rw[0];
+    if (last_path >= 32) my_gw[last_path - 32] = rw[1];
   }
   if (reg_cm) {
     if (lane < num_cw) my_gcm[lane] = rcm;
@@ -876,7 +837,7 @@ std::vector<at::Tensor> spin_couple_fwd_bwd_cuda(
           gp_ptr.data_ptr<int32_t>(), gp_out.data_ptr<int32_t>(),
           gp_spin.data_ptr<int32_t>(), gp_path.data_ptr<int32_t>(),
           gp_nbr.data_ptr<int32_t>(), gp_coup.data_ptr<scalar_t>(),
-          grad_density.data_ptr<scalar_t>(), N, int(C), int(G * P), int(P), int(M),
+          grad_density.data_ptr<scalar_t>(), N, int(C), int(G), int(P), int(M),
           int(num_paths), use_gt_smem, use_w_smem, use_phi_smem);
       C10_CUDA_KERNEL_LAUNCH_CHECK();
     }
@@ -972,7 +933,7 @@ std::vector<at::Tensor> spin_couple_pull_fwd_cuda(
           gp_ptr.data_ptr<int32_t>(), gp_out.data_ptr<int32_t>(),
           gp_spin.data_ptr<int32_t>(), gp_path.data_ptr<int32_t>(),
           gp_nbr.data_ptr<int32_t>(), gp_coup.data_ptr<scalar_t>(),
-          gd.data_ptr<scalar_t>(), N, int(C), int(G * P), int(P), int(M),
+          gd.data_ptr<scalar_t>(), N, int(C), int(G), int(P), int(M),
           int(num_paths), use_gt_smem, use_w_smem, use_phi_smem);
       C10_CUDA_KERNEL_LAUNCH_CHECK();
     }

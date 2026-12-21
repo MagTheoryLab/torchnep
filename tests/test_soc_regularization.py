@@ -1361,12 +1361,10 @@ def test_soc_rotation_flat_grad_injection_parity(tmp_path, device_name, dtype, r
         if fused_opt is not None:
             fused_opt.ensure_grads_allocated()
             grad_ptrs_before = [p.grad.data_ptr() for p in inj_params]
-            fused_opt.zero_grads()
-            m_inj.backward()
             main_grad_snap = [p.grad.detach().clone() for p in inj_params]
-            fused_opt.pack_grads()
             flat_grad = fused_opt.flat_grad
             flat_ptr_before = flat_grad.data_ptr()
+            fused_opt.write_loss_grads(m_inj)
             packed_main_snap = flat_grad.detach().clone()
             fused_opt.add_loss_grads_to_flat(r_inj)
             slices = fused_opt.param_slices
